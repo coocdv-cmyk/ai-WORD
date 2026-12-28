@@ -78,6 +78,18 @@ def create_app(home: str | Path | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+    @app.post("/api/dissect")
+    def dissect(req: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            url = str(req.get("url") or "").strip()
+            if not url:
+                raise ValueError("url is empty")
+            result = engine.dissect_site(url, learn=bool(req.get("learn", True)), install_skills=bool(req.get("install_skills", True)), max_assets=int(req.get("max_assets") or 6))
+            engine.save()
+            return result
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     @app.post("/api/devour")
     def devour(req: dict[str, Any] = Body(...)) -> dict[str, Any]:
         try:
@@ -217,7 +229,18 @@ INDEX_HTML = r"""<!doctype html>
         <pre id="p_out_box"></pre>
       </div>
 
-      <div class="card">
+            <div class="card">
+        <h2>?????? ??????? ?????? / Site Dissector</h2>
+        <label>URL</label>
+        <input id="x_url" value="https://example.com"/>
+        <div class="row">
+          <div><label>Max assets</label><input id="x_assets" type="number" value="6" min="0" max="20"/></div>
+          <div style="display:flex;align-items:end"><button onclick="dissectSite()">Dissect 4 Layers</button></div>
+        </div>
+        <pre id="x_out"></pre>
+      </div>
+
+<div class="card">
         <h2>ملاحظات الصدق / Honest Notes</h2>
         <pre id="notes">- لا يستخدم نماذج LLM خارجية أو أوزان جاهزة.
 - البحث/التوليد مبنيان على ذاكرة متعلمة (Hypergraph/HDC/BitNet) وقد يخطئ.
@@ -274,6 +297,16 @@ async function devour(){
     const per = parseInt(document.getElementById('d_per').value||'10',10);
     const d = await jpost('/api/devour',{topics, languages:langs, per_topic:per});
     out.textContent = JSON.stringify({fetched:d.report?.fetched, errors:(d.report?.errors||[]).slice(0,5), docs:d.status?.documents, nodes:d.status?.nodes, size:d.status?.home_bytes_human}, null, 2);
+    await refresh();
+  }catch(e){ out.textContent=String(e); }
+}
+async function dissectSite(){
+  const out=document.getElementById('x_out'); out.textContent='Dissecting...';
+  try{
+    const url=document.getElementById('x_url').value;
+    const max_assets=parseInt(document.getElementById('x_assets').value||'6',10);
+    const d = await jpost('/api/dissect',{url,max_assets,learn:true,install_skills:true});
+    out.textContent = JSON.stringify({ok:d.ok,url:d.url,stats:d.stats,stored:d.stored,design:d.layers?.design,api:d.layers?.api?.endpoints?.slice(0,10)}, null, 2);
     await refresh();
   }catch(e){ out.textContent=String(e); }
 }

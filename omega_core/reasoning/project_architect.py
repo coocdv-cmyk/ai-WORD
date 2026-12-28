@@ -279,6 +279,255 @@ def test_api_crud(tmp_path):
     }
 
 
+
+
+def _enterprise_platform_templates(name: str, spec: dict[str, Any]) -> dict[str, str]:
+    db_py = r'''from __future__ import annotations
+import hashlib
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'admin',
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS projects (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY(project_id) REFERENCES projects(id)
+);
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+def _hash_password(password: str) -> str:
+    return hashlib.sha256(("omega::" + str(password)).encode("utf-8")).hexdigest()
+
+def connect(db_path: str | Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    conn.commit()
+
+def create_app_db(db_path: str | Path) -> sqlite3.Connection:
+    conn = connect(db_path)
+    init_db(conn)
+    ensure_default_admin(conn)
+    return conn
+
+def ensure_default_admin(conn: sqlite3.Connection) -> None:
+    row = conn.execute("SELECT id FROM users WHERE username=?", ("admin",)).fetchone()
+    if row:
+        return
+    conn.execute("INSERT INTO users(username,password_hash,role) VALUES (?,?,?)", ("admin", _hash_password("admin123"), "admin"))
+    conn.commit()
+
+def authenticate(conn: sqlite3.Connection, username: str, password: str) -> dict[str, Any] | None:
+    row = conn.execute("SELECT id,username,password_hash,role FROM users WHERE username=?", (username,)).fetchone()
+    if not row:
+        return None
+    if row["password_hash"] != _hash_password(password):
+        return None
+    return {"id": row["id"], "username": row["username"], "role": row["role"]}
+
+def create_project(conn: sqlite3.Connection, name: str, owner: str) -> dict[str, Any]:
+    cur = conn.execute("INSERT INTO projects(name,owner,status) VALUES (?,?,?)", (name, owner, "active"))
+    conn.execute("INSERT INTO audit_logs(actor,action,detail) VALUES (?,?,?)", (owner, "create_project", name))
+    conn.commit()
+    row = conn.execute("SELECT * FROM projects WHERE id=?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+def list_projects(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    return [dict(r) for r in conn.execute("SELECT * FROM projects ORDER BY id DESC").fetchall()]
+
+def create_task(conn: sqlite3.Connection, project_id: int, title: str) -> dict[str, Any]:
+    cur = conn.execute("INSERT INTO tasks(project_id,title,status) VALUES (?,?,?)", (int(project_id), title, "open"))
+    conn.commit()
+    row = conn.execute("SELECT * FROM tasks WHERE id=?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+def list_tasks(conn: sqlite3.Connection, project_id: int | None = None) -> list[dict[str, Any]]:
+    if project_id is None:
+        rows = conn.execute("SELECT * FROM tasks ORDER BY id DESC").fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM tasks WHERE project_id=? ORDER BY id DESC", (int(project_id),)).fetchall()
+    return [dict(r) for r in rows]
+
+def dashboard(conn: sqlite3.Connection) -> dict[str, Any]:
+    return {
+        "users": int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]),
+        "projects": int(conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]),
+        "tasks": int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]),
+        "open_tasks": int(conn.execute("SELECT COUNT(*) FROM tasks WHERE status='open'").fetchone()[0]),
+    }
+'''
+    main_py = r"""from __future__ import annotations
+from pathlib import Path
+from typing import Any
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from .db import create_app_db, authenticate, create_project, list_projects, create_task, list_tasks, dashboard
+
+class LoginIn(BaseModel):
+    username: str = Field(min_length=1)
+    password: str = Field(min_length=1)
+
+class ProjectIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    owner: str = Field(min_length=1, max_length=80)
+
+class TaskIn(BaseModel):
+    project_id: int
+    title: str = Field(min_length=1, max_length=200)
+
+def create_app(db_path: str | Path | None = None) -> FastAPI:
+    root = Path(__file__).resolve().parents[1]
+    db_path = Path(db_path) if db_path else root / "enterprise.db"
+    conn = create_app_db(db_path)
+    app = FastAPI(title="Enterprise Platform")
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {"ok": True, "service": "enterprise_platform"}
+
+    @app.post("/api/auth/login")
+    def login(payload: LoginIn) -> dict[str, Any]:
+        user = authenticate(conn, payload.username, payload.password)
+        if not user:
+            raise HTTPException(status_code=401, detail="invalid credentials")
+        return {"ok": True, "user": user, "token": f"session-{user['username']}"}
+
+    @app.get("/api/projects")
+    def projects() -> dict[str, Any]:
+        return {"projects": list_projects(conn)}
+
+    @app.post("/api/projects")
+    def add_project(payload: ProjectIn) -> dict[str, Any]:
+        return create_project(conn, payload.name, payload.owner)
+
+    @app.get("/api/tasks")
+    def tasks(project_id: int | None = None) -> dict[str, Any]:
+        return {"tasks": list_tasks(conn, project_id=project_id)}
+
+    @app.post("/api/tasks")
+    def add_task(payload: TaskIn) -> dict[str, Any]:
+        return create_task(conn, payload.project_id, payload.title)
+
+    @app.get("/api/dashboard")
+    def dashboard_stats() -> dict[str, Any]:
+        return dashboard(conn)
+
+    frontend = root / "frontend"
+    if frontend.exists():
+        app.mount("/static", StaticFiles(directory=str(frontend)), name="static")
+
+        @app.get("/")
+        def index() -> FileResponse:
+            return FileResponse(str(frontend / "index.html"))
+    return app
+
+app = create_app()
+"""
+    test_py = r"""from __future__ import annotations
+from fastapi.testclient import TestClient
+from backend.main import create_app
+
+def test_enterprise_platform(tmp_path):
+    app = create_app(db_path=tmp_path / "app.db")
+    client = TestClient(app)
+    assert client.get("/api/health").status_code == 200
+    login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert login.status_code == 200
+    p = client.post("/api/projects", json={"name": "Alpha", "owner": "admin"})
+    assert p.status_code == 200
+    proj = p.json()
+    t = client.post("/api/tasks", json={"project_id": proj["id"], "title": "Setup"})
+    assert t.status_code == 200
+    assert client.get("/api/dashboard").status_code == 200
+    assert client.get("/").status_code == 200
+"""
+    index_html = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>{name}</title><link rel="stylesheet" href="/static/styles.css"/></head>
+<body><main class="wrap"><h1>{name}</h1><p class="muted">Enterprise platform (multi-table, auth, dashboard).</p>
+<section class="card"><h2>Login</h2><input id="username" value="admin"/><input id="password" value="admin123" type="password"/><button id="login">Login</button><pre id="loginOut"></pre></section>
+<section class="card"><h2>Dashboard</h2><button id="refresh">Refresh</button><pre id="dash">...</pre></section>
+<section class="card"><h2>Create Project</h2><input id="pname" placeholder="Project name"/><input id="owner" value="admin"/><button id="addProject">Create</button></section>
+<section class="card"><h2>Projects & Tasks</h2><pre id="projects">...</pre></section>
+</main><script src="/static/app.js"></script></body></html>"""
+    app_js = r"""async function refresh(){
+  const d = await (await fetch('/api/dashboard')).json();
+  document.getElementById('dash').textContent = JSON.stringify(d,null,2);
+  const p = await (await fetch('/api/projects')).json();
+  document.getElementById('projects').textContent = JSON.stringify(p,null,2);
+}
+document.getElementById('login').addEventListener('click', async ()=>{
+  const username=document.getElementById('username').value; const password=document.getElementById('password').value;
+  const r = await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password})});
+  document.getElementById('loginOut').textContent = await r.text();
+});
+document.getElementById('addProject').addEventListener('click', async ()=>{
+  const name=document.getElementById('pname').value; const owner=document.getElementById('owner').value;
+  await fetch('/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,owner})});
+  await refresh();
+});
+document.getElementById('refresh').addEventListener('click', refresh);
+refresh();"""
+    styles = "body{font-family:system-ui,Segoe UI,Arial,sans-serif;background:#0f172a;color:#e5e7eb;margin:0}.wrap{max-width:1000px;margin:24px auto;padding:0 16px}.card{background:#111827;border:1px solid #334155;border-radius:12px;padding:16px;margin:16px 0}input{padding:8px;margin:4px 6px 4px 0;background:#0b1220;color:#e5e7eb;border:1px solid #334155;border-radius:8px}button{padding:8px 14px;border-radius:8px;border:0;background:#2563eb;color:white;font-weight:700;cursor:pointer}pre{white-space:pre-wrap}.muted{color:#94a3b8}\n"
+    readme = f"""# {name}
+
+Generated enterprise platform (FastAPI + SQLite + static dashboard).
+
+## Run
+python -m pip install -r requirements.txt
+python -m uvicorn backend.main:app --reload
+
+Default login: admin / admin123
+
+## Endpoints
+- GET /api/health
+- POST /api/auth/login
+- GET/POST /api/projects
+- GET/POST /api/tasks
+- GET /api/dashboard
+"""
+    return {
+        "README.md": readme,
+        "requirements.txt": "fastapi>=0.110\nuvicorn>=0.27\npydantic>=2.0\npytest>=8.0\nhttpx>=0.27\n",
+        "backend/__init__.py": "",
+        "backend/db.py": db_py,
+        "backend/main.py": main_py,
+        "frontend/index.html": index_html,
+        "frontend/styles.css": styles,
+        "frontend/app.js": app_js,
+        "tests/__init__.py": "",
+        "tests/test_enterprise.py": test_py,
+    }
 def _webapp_templates(name: str, spec: dict[str, Any]) -> dict[str, str]:
     t = _api_templates(name, spec)
     t["README.md"] = f"# {name}\n\nGenerated interactive webapp (FastAPI + SQLite + static frontend).\n\n## Run\npython -m pip install -r requirements.txt\npython -m uvicorn backend.main:app --reload\n\nOpen http://127.0.0.1:8000/\n"
@@ -806,8 +1055,37 @@ def test_api_audit_and_summary(tmp_path):
 class ProjectArchitect:
     """Generate a small multi-file project and run bounded static checks."""
 
-    def build(self, project_type: str = "finance_audit", out_dir: str | Path = ".", *,
-              name: str | None = None, spec: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _merge_blueprints(self, templates: dict[str, str], spec: dict[str, Any]) -> dict[str, str]:
+        """Merge dissected design/code blueprints into generated templates (bounded)."""
+        templates = dict(templates)
+        blueprints = spec.get("blueprints") or []
+        if not isinstance(blueprints, list):
+            blueprints = []
+        css_tokens = []
+        js_snippets = []
+        for bp in blueprints[:5]:
+            if not isinstance(bp, dict):
+                continue
+            design = bp.get("design") or {}
+            for c in (design.get("colors") or [])[:8]:
+                css_tokens.append(str(c))
+            for f in (design.get("fonts") or [])[:4]:
+                css_tokens.append(f"font:{f}")
+            for snip in (bp.get("code_snippets") or [])[:2]:
+                if isinstance(snip, str) and len(snip) < 2000:
+                    js_snippets.append(snip)
+        # apply to frontend css/js when present
+        css_key = "frontend/styles.css"
+        if css_key in templates and css_tokens:
+            extra = "\n/* Blueprint tokens (dissected): " + ", ".join(css_tokens[:20]) + " */\n"
+            templates[css_key] = templates[css_key] + extra
+        js_key = "frontend/app.js"
+        if js_key in templates and js_snippets:
+            templates[js_key] = templates[js_key] + "\n// Blueprint code hints (dissected)\n" + "\n".join(f"// {line[:180]}" for s in js_snippets for line in str(s).splitlines()[:3]) + "\n"
+        return templates
+
+    def build(self, project_type: str = "finance_audit", out_dir: str | Path = ".",
+              *, name: str | None = None, spec: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = dict(spec or {})
         project_type = (project_type or "finance_audit").strip().lower()
         name = normalize_ws(name or spec.get("name") or project_type.replace("_", " ").title())
@@ -816,15 +1094,24 @@ class ProjectArchitect:
         if project_type in {"finance_audit", "audit", "finance"}:
             project_type = "finance_audit"
             templates = _finance_audit_templates(name, spec)
+            endpoints = ["/api/health", "/api/rules", "/api/transactions", "/api/audit", "/api/findings", "/api/summary"]
         elif project_type in {"api", "fastapi", "service"}:
             project_type = "api"
             templates = _api_templates(name, spec)
+            endpoints = ["/api/health", "/api/items", "/api/items/{item_id}"]
         elif project_type in {"webapp", "web", "site"}:
             project_type = "webapp"
             templates = _webapp_templates(name, spec)
+            endpoints = ["/api/health", "/api/items", "/api/items/{item_id}", "/"]
+        elif project_type in {"enterprise_platform", "enterprise", "platform"}:
+            project_type = "enterprise_platform"
+            templates = _enterprise_platform_templates(name, spec)
+            endpoints = ["/api/health", "/api/auth/login", "/api/projects", "/api/tasks", "/api/dashboard", "/"]
         else:
             project_type = "finance_audit"
             templates = _finance_audit_templates(name, spec)
+            endpoints = ["/api/health", "/api/rules", "/api/transactions", "/api/audit", "/api/findings", "/api/summary"]
+        templates = self._merge_blueprints(templates, spec)
         files = []
         for rel, content in templates.items():
             files.append(_write(root, rel, content))
@@ -839,7 +1126,8 @@ class ProjectArchitect:
             "file_count": len(files),
             "total_bytes": int(total_bytes),
             "scan": scan,
-            "endpoints": ["/api/health", "/api/rules", "/api/transactions", "/api/audit", "/api/findings", "/api/summary"],
+            "endpoints": endpoints,
+            "blueprints_merged": len(spec.get("blueprints") or []),
             "created": utc_now(),
             "verification_kind": "static_analysis_bounded",
         }

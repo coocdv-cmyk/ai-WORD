@@ -54,6 +54,7 @@ from ..reasoning.verifier import Verifier
 from ..skills.registry import SkillRegistry
 from ..swarm.crawler import ArxivSeeder, SwarmDevourer
 from ..swarm.universal_devourer import UniversalDevourer
+from ..swarm.site_dissector import SiteDissector
 from ..language.universal_learner import UniversalLanguageLearner
 from ..language.discourse_engine import DiscourseEngine
 from ..reasoning.project_architect import ProjectArchitect
@@ -63,6 +64,7 @@ from ..utils import (
     load_json,
     normalize_ws,
     save_json,
+    sha256_hex,
     utc_now,
 )
 from .kernel import NUMBA_AVAILABLE, BitwiseKernel, pack_bit_rows
@@ -1005,10 +1007,158 @@ class OmegaEngine:
             report["saved"] = self.save()
         return report
 
+    def evolve_once(self, *, topics: list[str] | None = None, languages: list[str] | None = None,
+                    urls: list[str] | None = None, train_steps: int = 50) -> dict[str, Any]:
+        """One bounded self-evolution cycle: ingest + synthesize skills + train + compact."""
+        topics = topics or ["software engineering", "physics", "mathematics", "accounting", "medicine"]
+        languages = languages or ["en", "ar", "zh"]
+        urls = urls or []
+        report: dict[str, Any] = {"ok": True, "started": utc_now(), "ingest": {}, "skills": {}, "train": {}, "compact": {}}
+        # 1) multi-source ingest (bulk)
+        dev = UniversalDevourer(user_agent=self.user_agent)
+        try:
+            report["ingest"]["wikipedia_bulk"] = dev.devour_wikipedia_bulk(
+                topics=topics[:3], languages=languages[:3], per_topic=10,
+                on_document=lambda doc: self.learn_text(doc.get("text",""), title=doc.get("title",""), source=doc.get("source","wikipedia"), url=doc.get("url",""), topic=doc.get("topic"), lang_hint=doc.get("lang")),
+                learn=True)
+        except Exception as exc:
+            report["ingest"]["wikipedia_bulk_error"] = str(exc)
+        try:
+            report["ingest"]["arxiv_bulk"] = dev.devour_arxiv_bulk(
+                query=topics[0] if topics else "machine learning", max_results=20,
+                on_document=lambda doc: self.learn_text(doc.get("text",""), title=doc.get("title",""), source="arxiv", url=doc.get("url",""), topic=doc.get("topic"), lang_hint="en"),
+                learn=True)
+        except Exception as exc:
+            report["ingest"]["arxiv_bulk_error"] = str(exc)
+        # 2) dissect sites
+        dissected = []
+        for u in urls[:3]:
+            try:
+                dissected.append(self.dissect_site(u, learn=True, install_skills=True, max_assets=4))
+            except Exception as exc:
+                dissected.append({"ok": False, "url": u, "error": str(exc)})
+        report["ingest"]["dissected"] = [{"url": d.get("url"), "ok": d.get("ok"), "claims": ((d.get("layers") or {}).get("knowledge") or {}).get("claims") if isinstance(d, dict) else None} for d in dissected]
+
+        # 3) autonomous skill synthesis from stored code_pattern nodes
+        synthesized = []
+        from ..reasoning.sandbox import Sandbox
+        sb = Sandbox()
+        for node in list(self.hg.nodes.values()):
+            if node.get("kind") != "code_pattern":
+                continue
+            data = node.get("data") or {}
+            if data.get("language") != "python":
+                continue
+            code = data.get("code") or ""
+            name = data.get("name") or "skill"
+            if not code or "def " not in code:
+                continue
+            ok, payload = sb.run_function(code, name, ())
+            if ok:
+                try:
+                    rec = self.skills.install(name, code, metadata={"source": "evolution_synthesis"})
+                    synthesized.append(rec.get("name"))
+                except Exception:
+                    pass
+            if len(synthesized) >= 10:
+                break
+        report["skills"] = {"synthesized": synthesized, "count": len(synthesized)}
+
+        # 4) incremental BitNet training
+        if int(train_steps) > 0:
+            try:
+                text = self._learned_text(limit_chars=120_000)
+                if text and len(text.strip()) >= 64:
+                    tr = self.train_lm(text=text, steps=int(train_steps), batch_size=32, lr=3e-3,
+                                       eval_every=max(1, int(train_steps)), seed=123, val_fraction=0.1,
+                                       max_bytes=120_000, fresh=False)
+                    report["train"] = {"ok": True, "final_loss": tr.get("final_loss"), "steps": int(train_steps)}
+                else:
+                    report["train"] = {"ok": False, "skipped": "no_text"}
+            except Exception as exc:
+                report["train"] = {"ok": False, "error": str(exc)}
+
+        # 5) holographic compaction / prune
+        try:
+            pruned = self.hg.prune_low_confidence(min_confidence=0.25, min_weight=1.0)
+            report["compact"] = {"ok": True, "pruned": pruned, "nodes": len(self.hg.nodes), "edges": len(self.hg.edges)}
+        except Exception as exc:
+            report["compact"] = {"ok": False, "error": str(exc)}
+
+        report["finished"] = utc_now()
+        report["status"] = self.status()
+        return report
+
+    def dissect_site(self, url: str, *, learn: bool = True, install_skills: bool = True,
+                     max_assets: int = 8) -> dict[str, Any]:
+        """Dissect a website into 4 layers and optionally store as blueprint/knowledge."""
+        dissector = SiteDissector(timeout=12.0, max_bytes=1_500_000, max_assets=max_assets, allow_private=False,
+                                  user_agent=self.user_agent)
+        result = dissector.dissect_sync(url)
+        if not result.get("ok"):
+            return result
+        layers = result.get("layers") or {}
+        blueprint = result.get("blueprint") or {}
+        # store blueprint node
+        bp_id = self.hg.add_node("design_blueprint", blueprint.get("url") or url, data={
+            "url": blueprint.get("url"),
+            "domain": blueprint.get("domain"),
+            "design": (layers.get("design") or {}),
+            "api": (layers.get("api") or {}),
+            "code_summary": (layers.get("code") or {}).get("patterns", [])[:10],
+            "knowledge": {"claims": len((layers.get("knowledge") or {}).get("claims") or [])},
+            "code_snippets": blueprint.get("code_snippets", []),
+            "created": blueprint.get("created"),
+            "updated": utc_now(),
+        })
+        # knowledge layer
+        knowledge = layers.get("knowledge") or {}
+        claims_added = 0
+        if learn and (knowledge.get("text") or ""):
+            learn_res = self.learn_text(knowledge.get("text", ""), title=blueprint.get("domain") or url,
+                                        source="site_dissection", url=blueprint.get("url") or url,
+                                        topic=blueprint.get("domain") or url)
+            claims_added = int(learn_res.get("claim_edges") or 0)
+        # code layer -> code patterns / skills
+        skills_installed = []
+        patterns_added = 0
+        code = layers.get("code") or {}
+        for pat in (code.get("patterns") or [])[:30]:
+            p = dict(pat)
+            p["source"] = "site_dissection"
+            patterns_added += 1
+            self.hg.add_node("code_pattern", f"{p.get('language','code')}:{p.get('name','pattern')}:{sha256_hex(str(p)[:200].encode('utf-8',errors='ignore'))[:10]}", data=p)
+        if install_skills:
+            for sk in (code.get("skills") or [])[:10]:
+                code_text = sk.get("code") or ""
+                name = sk.get("name") or "skill"
+                try:
+                    rec = self.skills.install(name, code_text, metadata={"source": "site_dissection", "url": blueprint.get("url")})
+                    skills_installed.append(rec.get("name"))
+                except Exception:
+                    pass
+        result["stored"] = {"blueprint_node": bp_id, "claims_added": claims_added, "patterns_added": patterns_added, "skills_installed": skills_installed}
+        self.meta["counters"]["dissect_calls"] = int(self.meta["counters"].get("dissect_calls", 0)) + 1
+        return result
+
+    def _latest_blueprints(self, limit: int = 3) -> list[dict[str, Any]]:
+        blueprints = []
+        for node in self.hg.nodes.values():
+            if node.get("kind") != "design_blueprint":
+                continue
+            data = dict(node.get("data") or {})
+            data["label"] = node.get("label")
+            blueprints.append(data)
+        blueprints.sort(key=lambda d: str(d.get("updated") or d.get("created") or ""), reverse=True)
+        return blueprints[: max(0, int(limit))]
+
     def build_project(self, project_type: str = "finance_audit", out_dir: str | Path | None = None, *,
                       name: str | None = None, spec: dict[str, Any] | None = None, save: bool = False) -> dict[str, Any]:
         target = Path(out_dir) if out_dir else (self.home / "projects" / (project_type or "project"))
-        report = self.architect.build(project_type=project_type, out_dir=target, name=name, spec=spec)
+        spec2 = dict(spec or {})
+        if "blueprints" not in spec2:
+            spec2["blueprints"] = self._latest_blueprints(limit=3)
+        report = self.architect.build(project_type=project_type, out_dir=target, name=name, spec=spec2)
         self.meta["counters"]["build_project_calls"] = int(self.meta["counters"].get("build_project_calls", 0)) + 1
         if save:
             report["saved"] = self.save()

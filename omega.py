@@ -647,6 +647,18 @@ def cmd_write_article(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_dissect_site(args: argparse.Namespace) -> int:
+    engine = OmegaEngine(getattr(args, "home", None))
+    result = engine.dissect_site(args.url, learn=not args.no_learn, install_skills=not args.no_install_skills, max_assets=args.max_assets)
+    if not args.no_save:
+        engine.save()
+    if getattr(args, "json", False):
+        _json_dump(result)
+    else:
+        print(json.dumps({"ok": result.get("ok"), "url": result.get("url"), "stats": result.get("stats"), "stored": result.get("stored"), "error": result.get("error")}, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 2
+
+
 def cmd_ui(args: argparse.Namespace) -> int:
     import uvicorn
     from omega_core.runtime.web_ui import create_app
@@ -877,6 +889,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_article.add_argument("--max-paragraphs", type=int, default=4)
     p_article.add_argument("--no-save", action="store_true")
 
+    # dissect-site
+    p_dissect = sub.add_parser("dissect-site", parents=[common], help="Dissect a website into design/code/API/knowledge layers")
+    p_dissect.add_argument("--url", required=True)
+    p_dissect.add_argument("--max-assets", type=int, default=8)
+    p_dissect.add_argument("--no-learn", action="store_true")
+    p_dissect.add_argument("--no-install-skills", action="store_true")
+    p_dissect.add_argument("--no-save", action="store_true")
+
     # ui
     p_ui = sub.add_parser("ui", parents=[common], help="Launch local web UI (FastAPI)")
     p_ui.add_argument("--host", default="127.0.0.1")
@@ -888,6 +908,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.set_defaults(func=cmd_build_project)
     p_night.set_defaults(func=cmd_night_devour)
     p_article.set_defaults(func=cmd_write_article)
+    p_dissect.set_defaults(func=cmd_dissect_site)
     p_ui.set_defaults(func=cmd_ui)
 
     p = sub.add_parser("skill", parents=[common], help="list/show/run permanently installed skills")

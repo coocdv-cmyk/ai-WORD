@@ -57,7 +57,9 @@ class NightlyDevourerDaemon:
                  wiki_base_url: str | None = None, transport: Any = None,
                  sleep_fn: Callable[[float], None] | None = None,
                  max_runs: int | None = None,
-                 train_steps_per_checkpoint: int = 50):
+                 train_steps_per_checkpoint: int = 50,
+                 evolve_every_mins: float = 60.0,
+                 evolve_urls: list[str] | None = None):
         self.engine = engine
         self.hours = float(hours)
         self.checkpoint_mins = float(checkpoint_mins)
@@ -70,6 +72,10 @@ class NightlyDevourerDaemon:
         self.sleep_fn = sleep_fn or time.sleep
         self.max_runs = max_runs
         self.train_steps_per_checkpoint = max(0, int(train_steps_per_checkpoint))
+        self.evolve_every_mins = float(evolve_every_mins)
+        self.evolve_urls = list(evolve_urls or [])
+        # disable network-heavy evolution automatically in mock-transport tests unless explicitly requested
+        self.enable_evolution = transport is None
 
     def _home_bytes(self) -> int:
         try:
@@ -218,6 +224,7 @@ class NightlyDevourerDaemon:
         start = time.monotonic()
         deadline = start + max(0.0, hours) * 3600.0
         next_checkpoint = start + max(0.1, self.checkpoint_mins) * 60.0
+        next_evolve = start + max(1.0, self.evolve_every_mins) * 60.0
         docs_since_checkpoint = 0
         runs = 0
         errors: list[dict[str, Any]] = []
@@ -337,6 +344,15 @@ class NightlyDevourerDaemon:
                 checkpoints.append(self._checkpoint("periodic"))
                 docs_since_checkpoint = 0
                 next_checkpoint = now + max(0.1, self.checkpoint_mins) * 60.0
+
+            if self.enable_evolution and now >= next_evolve:
+                try:
+                    evo = self.engine.evolve_once(topics=[topic], languages=[lang, "en"], urls=self.evolve_urls,
+                                                  train_steps=self.train_steps_per_checkpoint)
+                    checkpoints.append({"reason": "evolution", "at": utc_now(), "evolution": {"ok": evo.get("ok"), "skills": evo.get("skills")}})
+                except Exception as exc:
+                    errors.append({"at": utc_now(), "topic": topic, "lang": lang, "source": "evolution", "error": str(exc)})
+                next_evolve = now + max(1.0, self.evolve_every_mins) * 60.0
 
             self.sleep_fn(0.0)
 
