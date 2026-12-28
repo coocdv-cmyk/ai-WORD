@@ -1,0 +1,768 @@
+{
+  "tasks": [
+    {
+      "name": "sum_even_squares",
+      "description": "Sum of squares of the even numbers in a list of integers.",
+      "args_names": [
+        "x"
+      ],
+      "examples": [
+        {
+          "args": [
+            [
+              2,
+              4,
+              6
+            ]
+          ],
+          "expected": 56
+        },
+        {
+          "args": [
+            [
+              1,
+              3,
+              5
+            ]
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            [
+              -2,
+              0,
+              2,
+              3
+            ]
+          ],
+          "expected": 8
+        },
+        {
+          "args": [
+            []
+          ],
+          "expected": 0
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": [
+        "nonnegative_output"
+      ]
+    },
+    {
+      "name": "sum_positive_squares",
+      "description": "Sum of squares of the strictly positive numbers in a list of integers.",
+      "args_names": [
+        "x"
+      ],
+      "examples": [
+        {
+          "args": [
+            [
+              1,
+              2,
+              3
+            ]
+          ],
+          "expected": 14
+        },
+        {
+          "args": [
+            [
+              -1,
+              -2
+            ]
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            [
+              0,
+              4
+            ]
+          ],
+          "expected": 16
+        },
+        {
+          "args": [
+            [
+              -3,
+              2,
+              5
+            ]
+          ],
+          "expected": 29
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": [
+        "nonnegative_output"
+      ]
+    },
+    {
+      "name": "count_positive_even",
+      "description": "Count how many strictly positive even integers a list contains.",
+      "args_names": [
+        "x"
+      ],
+      "examples": [
+        {
+          "args": [
+            [
+              2,
+              4,
+              5,
+              -2,
+              0
+            ]
+          ],
+          "expected": 2
+        },
+        {
+          "args": [
+            [
+              1,
+              3
+            ]
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            [
+              0,
+              0
+            ]
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            [
+              -1
+            ]
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            [
+              6,
+              8,
+              10,
+              7
+            ]
+          ],
+          "expected": 3
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": [
+        "nonnegative_output"
+      ]
+    },
+    {
+      "name": "filter_even_sorted",
+      "description": "Keep even integers from a list and sort them in ascending order (duplicates kept).",
+      "args_names": [
+        "x"
+      ],
+      "examples": [
+        {
+          "args": [
+            [
+              5,
+              2,
+              8,
+              3,
+              2
+            ]
+          ],
+          "expected": [
+            2,
+            2,
+            8
+          ]
+        },
+        {
+          "args": [
+            [
+              1,
+              3
+            ]
+          ],
+          "expected": []
+        },
+        {
+          "args": [
+            [
+              -4,
+              -1,
+              6,
+              0
+            ]
+          ],
+          "expected": [
+            -4,
+            0,
+            6
+          ]
+        },
+        {
+          "args": [
+            []
+          ],
+          "expected": []
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": [
+        "sorted",
+        "idempotent"
+      ]
+    },
+    {
+      "name": "filter_map_pos_even_sq",
+      "description": "Square the strictly positive even integers of a list, dropping all other values, sorted ascending.",
+      "args_names": [
+        "x"
+      ],
+      "examples": [
+        {
+          "args": [
+            [
+              -4,
+              -2,
+              0,
+              2,
+              3,
+              4
+            ]
+          ],
+          "expected": [
+            4,
+            16
+          ]
+        },
+        {
+          "args": [
+            [
+              1,
+              3
+            ]
+          ],
+          "expected": []
+        },
+        {
+          "args": [
+            []
+          ],
+          "expected": []
+        },
+        {
+          "args": [
+            [
+              8,
+              2,
+              6,
+              -4,
+              0
+            ]
+          ],
+          "expected": [
+            4,
+            36,
+            64
+          ]
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": [
+        "sorted",
+        "nonnegative_output"
+      ]
+    },
+    {
+      "name": "unique_evens",
+      "description": "Distinct even integers from a list, sorted ascending.",
+      "args_names": [
+        "x"
+      ],
+      "examples": [
+        {
+          "args": [
+            [
+              2,
+              2,
+              4,
+              5,
+              6,
+              4
+            ]
+          ],
+          "expected": [
+            2,
+            4,
+            6
+          ]
+        },
+        {
+          "args": [
+            [
+              1,
+              3
+            ]
+          ],
+          "expected": []
+        },
+        {
+          "args": [
+            []
+          ],
+          "expected": []
+        },
+        {
+          "args": [
+            [
+              -2,
+              0,
+              -2,
+              3,
+              0
+            ]
+          ],
+          "expected": [
+            -2,
+            0
+          ]
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": [
+        "sorted",
+        "idempotent"
+      ]
+    },
+    {
+      "name": "prefix_sums",
+      "description": "Running cumulative sums of a list of numbers.",
+      "args_names": [
+        "x"
+      ],
+      "examples": [
+        {
+          "args": [
+            [
+              1,
+              2,
+              3
+            ]
+          ],
+          "expected": [
+            1,
+            3,
+            6
+          ]
+        },
+        {
+          "args": [
+            [
+              5
+            ]
+          ],
+          "expected": [
+            5
+          ]
+        },
+        {
+          "args": [
+            []
+          ],
+          "expected": []
+        },
+        {
+          "args": [
+            [
+              -1,
+              1,
+              -1
+            ]
+          ],
+          "expected": [
+            -1,
+            0,
+            -1
+          ]
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": []
+    },
+    {
+      "name": "reverse_string",
+      "description": "Reverse the characters of a string",
+      "args_names": [
+        "text"
+      ],
+      "examples": [
+        {
+          "args": [
+            "abc"
+          ],
+          "expected": "cba"
+        },
+        {
+          "args": [
+            ""
+          ],
+          "expected": ""
+        },
+        {
+          "args": [
+            "a"
+          ],
+          "expected": "a"
+        },
+        {
+          "args": [
+            "hello world"
+          ],
+          "expected": "dlrow olleh"
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": []
+    },
+    {
+      "name": "count_vowels",
+      "description": "Count ASCII vowels (a, e, i, o, u) in a string, case-insensitive",
+      "args_names": [
+        "text"
+      ],
+      "examples": [
+        {
+          "args": [
+            "hello"
+          ],
+          "expected": 2
+        },
+        {
+          "args": [
+            "xyz"
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            "AEIOU"
+          ],
+          "expected": 5
+        },
+        {
+          "args": [
+            ""
+          ],
+          "expected": 0
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": [
+        "nonnegative_output"
+      ]
+    },
+    {
+      "name": "is_palindrome",
+      "description": "Check whether a string reads the same forwards and backwards (case-sensitive).",
+      "args_names": [
+        "text"
+      ],
+      "examples": [
+        {
+          "args": [
+            "racecar"
+          ],
+          "expected": true
+        },
+        {
+          "args": [
+            "abba"
+          ],
+          "expected": true
+        },
+        {
+          "args": [
+            "abc"
+          ],
+          "expected": false
+        },
+        {
+          "args": [
+            ""
+          ],
+          "expected": true
+        },
+        {
+          "args": [
+            "a"
+          ],
+          "expected": true
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": []
+    },
+    {
+      "name": "max_two",
+      "description": "Larger of two integers.",
+      "args_names": [
+        "a",
+        "b"
+      ],
+      "examples": [
+        {
+          "args": [
+            3,
+            5
+          ],
+          "expected": 5
+        },
+        {
+          "args": [
+            -2,
+            -7
+          ],
+          "expected": -2
+        },
+        {
+          "args": [
+            4,
+            4
+          ],
+          "expected": 4
+        },
+        {
+          "args": [
+            0,
+            -1
+          ],
+          "expected": 0
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": []
+    },
+    {
+      "name": "sq_plus_one",
+      "description": "Square an integer and add one.",
+      "args_names": [
+        "x"
+      ],
+      "examples": [
+        {
+          "args": [
+            3
+          ],
+          "expected": 10
+        },
+        {
+          "args": [
+            0
+          ],
+          "expected": 1
+        },
+        {
+          "args": [
+            -2
+          ],
+          "expected": 5
+        },
+        {
+          "args": [
+            5
+          ],
+          "expected": 26
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": [
+        "nonnegative_output"
+      ]
+    },
+    {
+      "name": "digits_sum",
+      "description": "Sum of the decimal digits of an integer's absolute value.",
+      "args_names": [
+        "n"
+      ],
+      "examples": [
+        {
+          "args": [
+            123
+          ],
+          "expected": 6
+        },
+        {
+          "args": [
+            0
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            999
+          ],
+          "expected": 27
+        },
+        {
+          "args": [
+            10
+          ],
+          "expected": 1
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": [
+        "nonnegative_output"
+      ]
+    },
+    {
+      "name": "factorial",
+      "description": "Factorial of a non-negative integer.",
+      "args_names": [
+        "n"
+      ],
+      "examples": [
+        {
+          "args": [
+            0
+          ],
+          "expected": 1
+        },
+        {
+          "args": [
+            1
+          ],
+          "expected": 1
+        },
+        {
+          "args": [
+            5
+          ],
+          "expected": 120
+        },
+        {
+          "args": [
+            10
+          ],
+          "expected": 3628800
+        }
+      ],
+      "checks": [
+        "deterministic",
+        "pure"
+      ],
+      "properties": [
+        "nonnegative_output"
+      ]
+    },
+    {
+      "name": "reverse_words",
+      "description": "Reverse the order of whitespace-separated words in a string, normalising whitespace",
+      "args_names": [
+        "text"
+      ],
+      "examples": [
+        {
+          "args": [
+            "hello world"
+          ],
+          "expected": "world hello"
+        },
+        {
+          "args": [
+            "a"
+          ],
+          "expected": "a"
+        },
+        {
+          "args": [
+            ""
+          ],
+          "expected": ""
+        },
+        {
+          "args": [
+            "one two three"
+          ],
+          "expected": "three two one"
+        },
+        {
+          "args": [
+            "a  b"
+          ],
+          "expected": "b a"
+        }
+      ],
+      "checks": [
+        "total",
+        "deterministic",
+        "pure"
+      ],
+      "properties": []
+    }
+  ]
+}

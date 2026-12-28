@@ -1,0 +1,908 @@
+"""OmegaEngine: the integrated, persistent, CPU-only reasoning core.
+
+One engine instance owns five cooperating layers and keeps all mutable state
+inside a single ``home`` directory (default ``./omega_data``) whose total size
+is guarded by the 1 GiB core limit:
+
+1. BitNet layer .......... :class:`FractalBitNet` byte language model (trained from scratch)
+2. Swarm layer ........... :class:`SwarmDevourer` polite crawler + arXiv seeder
+3. Memory layer .......... HDC + causal hypergraph + online Hebbian associations
+4. Reasoning layer ....... symbolic math, Horn logic, sandboxed program synthesis
+5. Kernel layer .......... 1-bit XNOR-popcount GEMV (Numba/NumPy)
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import platform
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+import numpy as np
+
+from ..config import (
+    APP_NAME,
+    BITNET_BASE,
+    BITNET_CONTEXT,
+    BITNET_EMBED_BITS,
+    BITNET_HIDDEN,
+    BITNET_LAYERS,
+    BITNET_VOCAB,
+    CORE_LIMIT_BYTES,
+    CRAWL_USER_AGENT,
+    DEFAULT_HOME,
+    HDC_DIM,
+    HEBB_ACTIVE,
+    HEBB_DIM,
+    VERSION,
+)
+from ..learning.hebbian import HebbianMemory
+from ..memory.hdc import HDC
+from ..memory.hypergraph import CausalHypergraph
+from ..memory.text import detect_scripts, extract_claims, tokenize
+from ..neural.fractal_bitnet import BitNetConfig, FractalBitNet
+from ..reasoning.first_principles import FirstPrinciplesEngine
+from ..reasoning.logic import LogicEngine
+from ..reasoning.math_solver import MathSolver
+from ..reasoning.sandbox import Sandbox, static_check
+from ..reasoning.synthesizer import ProgramSynthesizer
+from ..reasoning.verifier import Verifier
+from ..skills.registry import SkillRegistry
+from ..swarm.crawler import ArxivSeeder, SwarmDevourer
+from ..utils import (
+    dir_size,
+    human_bytes,
+    load_json,
+    normalize_ws,
+    save_json,
+    utc_now,
+)
+from .kernel import NUMBA_AVAILABLE, BitwiseKernel, pack_bit_rows
+
+__all__ = ["OmegaEngine", "BudgetExceeded", "default_bitnet_config"]
+
+
+class BudgetExceeded(RuntimeError):
+    """Raised when persisting state would push the core above its byte limit."""
+
+
+def default_bitnet_config() -> BitNetConfig:
+    return BitNetConfig(
+        context=BITNET_CONTEXT,
+        embed_bits=BITNET_EMBED_BITS,
+        hidden=BITNET_HIDDEN,
+        base=BITNET_BASE,
+        layers=BITNET_LAYERS,
+        vocab=BITNET_VOCAB,
+    )
+
+
+def _clone_config(cfg: BitNetConfig) -> BitNetConfig:
+    return BitNetConfig(
+        context=cfg.context, embed_bits=cfg.embed_bits, hidden=cfg.hidden,
+        base=cfg.base, layers=cfg.layers, vocab=cfg.vocab, seed=cfg.seed,
+    )
+
+
+def _default_meta() -> dict[str, Any]:
+    now = utc_now()
+    return {
+        "format": "omega-engine-state",
+        "version": 1,
+        "name": APP_NAME,
+        "created": now,
+        "updated": now,
+        "counters": {
+            "learn_calls": 0,
+            "crawl_sessions": 0,
+            "train_runs": 0,
+            "invent_calls": 0,
+            "questions": 0,
+            "skill_runs": 0,
+        },
+        "last_crawl": None,
+        "last_train": None,
+    }
+
+
+class OmegaEngine:
+    def __init__(self, home: str | Path | None = None, *,
+                 hdc_dim: int = HDC_DIM, hebb_dim: int = HEBB_DIM, hebb_active: int = HEBB_ACTIVE,
+                 hebbian_lr: float = 0.5,
+                 bitnet_config: BitNetConfig | None = None, user_agent: str = CRAWL_USER_AGENT,
+                 sandbox_timeout: float = 4.0, limit_bytes: int | None = None,
+                 autoload: bool = True):
+        self.home = Path(home) if home else Path(DEFAULT_HOME)
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.limit_bytes = int(limit_bytes) if limit_bytes is not None else int(CORE_LIMIT_BYTES)
+        self.user_agent = user_agent
+
+        self.hg_path = self.home / "hypergraph.omhg"
+        self.hebbian_path = self.home / "hebbian.omhb"
+        self.bitnet_path = self.home / "bitnet.omgb"
+        self.logic_path = self.home / "logic.json"
+        self.meta_path = self.home / "engine.json"
+        self.skills_dir = self.home / "skills"
+
+        # Layer 3: memory.
+        self.hdc = HDC(dim=int(hdc_dim))
+        self.hypergraph = CausalHypergraph(hdc=self.hdc)
+        self.hg = self.hypergraph  # short alias used by FirstPrinciplesEngine
+        # lr=0.5 keeps single-pass associations above the int8 persistence step.
+        self.hebbian = HebbianMemory(dim=int(hebb_dim), active=int(hebb_active), lr=float(hebbian_lr))
+
+        # Layer 4: reasoning, sandbox, skills.
+        self.sandbox = Sandbox(default_timeout=float(sandbox_timeout))
+        self.verifier = Verifier(self.sandbox)
+        self.synth = ProgramSynthesizer()
+        self.skills = SkillRegistry(self.skills_dir, sandbox=self.sandbox)
+        self.first_principles = FirstPrinciplesEngine(
+            self.hg, self.hdc, self.hebbian, self.skills, verifier=self.verifier, synthesizer=self.synth,
+        )
+        self.math = MathSolver()
+        self.logic = LogicEngine()
+
+        # Layer 1 & 5.
+        self.bitnet = FractalBitNet(bitnet_config or default_bitnet_config())
+        self.kernel = BitwiseKernel()
+
+        self.meta = _default_meta()
+        self.loaded: dict[str, bool] = {
+            "hypergraph": False, "hebbian": False, "bitnet": False, "logic": False, "meta": False,
+        }
+        if autoload:
+            self._load_all()
+
+    # ------------------------------------------------------------------ persistence
+    def _load_all(self) -> None:
+        if self.hg_path.exists():
+            self.hg.load(self.hg_path)
+            self.loaded["hypergraph"] = True
+        if self.hebbian_path.exists():
+            try:
+                self.hebbian.load(self.hebbian_path)
+            except ValueError as exc:
+                raise ValueError(
+                    f"cannot load Hebbian memory from {self.hebbian_path}: {exc}; "
+                    f"configured dim={self.hebbian.dim}"
+                ) from exc
+            self.loaded["hebbian"] = True
+        if self.bitnet_path.exists():
+            self.bitnet = FractalBitNet.load(self.bitnet_path)
+            self.loaded["bitnet"] = True
+        if self.logic_path.exists():
+            payload = load_json(self.logic_path, None)
+            if isinstance(payload, dict):
+                facts = payload.get("facts")
+                if isinstance(facts, list):
+                    for fact in facts:
+                        if isinstance(fact, dict) and fact.get("prop"):
+                            self.logic.add_fact(
+                                str(fact["prop"]),
+                                confidence=float(fact.get("confidence", 1.0)),
+                                source=str(fact.get("source", "given")),
+                            )
+                rules = payload.get("rules")
+                if isinstance(rules, list):
+                    for rule in rules:
+                        if not isinstance(rule, dict):
+                            continue
+                        ants = [str(a) for a in (rule.get("antecedents") or []) if str(a).strip()]
+                        cons = str(rule.get("consequent") or "").strip()
+                        if ants and cons:
+                            try:
+                                self.logic.add_rule(ants, cons, confidence=float(rule.get("confidence", 1.0)),
+                                                    source=str(rule.get("source", "given")))
+                            except ValueError:
+                                pass
+                self.loaded["logic"] = True
+        meta = load_json(self.meta_path, None)
+        if isinstance(meta, dict):
+            defaults = _default_meta()
+            merged = {**defaults, **meta}
+            counters = {**defaults["counters"], **(meta.get("counters") if isinstance(meta.get("counters"), dict) else {})}
+            merged["counters"] = counters
+            self.meta = merged
+            self.loaded["meta"] = True
+
+    def _logic_payload(self) -> dict[str, Any]:
+        facts = []
+        for fact in self.logic.facts.values():
+            if fact.get("proof") is None:  # persist asserted facts only; derived facts are recomputed
+                facts.append({
+                    "prop": fact["prop"],
+                    "confidence": float(fact.get("confidence", 1.0)),
+                    "source": fact.get("source", "given"),
+                })
+        return {
+            "format": "omega-logic-state",
+            "version": 1,
+            "updated": utc_now(),
+            "facts": facts,
+            "rules": [dict(rule) for rule in self.logic.rules],
+        }
+
+    def _save_logic(self) -> int:
+        payload = self._logic_payload()
+        save_json(self.logic_path, payload, indent=2)
+        return self.logic_path.stat().st_size if self.logic_path.exists() else 0
+
+    def _check_budget(self, extra_bytes: int = 0) -> int:
+        used = dir_size(self.home)
+        if used + int(extra_bytes) > self.limit_bytes:
+            raise BudgetExceeded(
+                f"core footprint {human_bytes(used + int(extra_bytes))} exceeds limit "
+                f"{human_bytes(self.limit_bytes)} (home={self.home})"
+            )
+        return used
+
+    def _sizes(self) -> dict[str, int]:
+        sizes = {
+            "hypergraph_bytes": self.hg_path.stat().st_size if self.hg_path.exists() else 0,
+            "hebbian_bytes": self.hebbian_path.stat().st_size if self.hebbian_path.exists() else 0,
+            "bitnet_bytes": self.bitnet_path.stat().st_size if self.bitnet_path.exists() else 0,
+            "logic_bytes": self.logic_path.stat().st_size if self.logic_path.exists() else 0,
+            "meta_bytes": self.meta_path.stat().st_size if self.meta_path.exists() else 0,
+            "skills_bytes": dir_size(self.skills_dir),
+        }
+        sizes["total_bytes"] = dir_size(self.home)
+        return sizes
+
+    def save(self) -> dict[str, Any]:
+        """Persist every layer atomically and enforce the footprint ceiling."""
+        self._check_budget()
+        sizes: dict[str, Any] = {}
+        sizes["hypergraph_bytes"] = int(self.hg.save(self.hg_path))
+        sizes["hebbian_bytes"] = int(self.hebbian.save(self.hebbian_path))
+        sizes["bitnet_bytes"] = int(self.bitnet.save(self.bitnet_path))
+        sizes["logic_bytes"] = int(self._save_logic())
+        self.meta["updated"] = utc_now()
+        self.meta["version"] = VERSION
+        self.meta["name"] = APP_NAME
+        self.meta["last_counts"] = {
+            "documents": int(self.hg.stats()["documents"]),
+            "claims_edges": int(self.hg.stats()["claims"]),
+            "hebbian_observations": int(self.hebbian.observations),
+            "skills": len(self.skills.list()),
+            "logic_facts": len(self.logic.facts),
+            "logic_rules": len(self.logic.rules),
+        }
+        save_json(self.meta_path, self.meta, indent=2)
+        sizes["meta_bytes"] = self.meta_path.stat().st_size
+        sizes["skills_bytes"] = dir_size(self.skills_dir)
+        total = dir_size(self.home)
+        sizes["total_bytes"] = total
+        sizes["limit_bytes"] = self.limit_bytes
+        sizes["used_fraction"] = round(total / max(1, self.limit_bytes), 6)
+        sizes["within_budget"] = total <= self.limit_bytes
+        if total > self.limit_bytes:
+            raise BudgetExceeded(
+                f"core footprint {human_bytes(total)} exceeds limit {human_bytes(self.limit_bytes)}"
+            )
+        self.loaded = {k: True for k in self.loaded}
+        return sizes
+
+    # ------------------------------------------------------------------ layer 3: learning
+    def learn_text(self, text: str, title: str = "", source: str = "local", url: str = "",
+                   *, learn_hebbian: bool = True, extract_causal_claims: bool = True,
+                   extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Store a document, extract provenance-carrying claims and update Hebbian memory.
+
+        This method mutates in-memory state; call :meth:`save` to persist it.
+        """
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("text is empty")
+        title = normalize_ws(title)
+        if not title:
+            first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "Untitled")
+            title = normalize_ws(first)[:80] or "Untitled"
+        doc_id = self.hg.add_document(title=title, text=text, source=source, url=url, extra=extra)
+        claims = extract_claims(text) if extract_causal_claims else []
+        claim_edges: list[str] = []
+        for claim in claims:
+            eid = self.hg.add_claim(
+                claim["subject"], claim["relation"], claim["object"],
+                confidence=float(claim.get("confidence", 0.75)),
+                evidence={
+                    "doc_id": doc_id, "title": title[:120], "source": source,
+                    "url": url, "sentence": claim.get("sentence", ""),
+                },
+            )
+            if eid:
+                claim_edges.append(eid)
+        updates = self.hebbian.observe(text) if learn_hebbian else 0
+        self.meta["counters"]["learn_calls"] = int(self.meta["counters"].get("learn_calls", 0)) + 1
+        doc = self.hg.nodes.get(doc_id, {})
+        data = doc.get("data", {})
+        return {
+            "doc_id": doc_id,
+            "title": data.get("title", title),
+            "chars": len(text),
+            "tokens": len(tokenize(text)),
+            "language": data.get("lang", "unknown"),
+            "scripts": data.get("scripts", detect_scripts(text[:20_000])),
+            "claims_extracted": len(claims),
+            "claim_edges": len(set(claim_edges)),
+            "hebbian_updates": int(updates),
+            "truncated_in_graph": bool(data.get("truncated", False)),
+        }
+
+    def learn_file(self, path: str | Path, title: str | None = None, source: str = "file") -> dict[str, Any]:
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(f"file not found: {path}")
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        result = self.learn_text(text, title=title or path.stem.replace("_", " ").replace("-", " "),
+                                 source=source, url=path.resolve().as_uri())
+        result["file"] = str(path)
+        return result
+
+    # ------------------------------------------------------------------ layer 2: swarm
+    async def crawl(self, seeds: Iterable[str] | None = None, query: str | None = None, *,
+                    max_pages: int = 5, max_depth: int = 1, time_budget: float = 30.0,
+                    self_seed: bool = True, self_seed_queries: list[str] | None = None,
+                    follow: bool = True, save: bool = True, allow_private: bool = False,
+                    default_delay: float = 1.0, max_self_seeds: int = 1, max_bytes: int = 1_500_000,
+                    same_domain: bool = False, seeder: ArxivSeeder | None = None,
+                    transport: Any = None) -> dict[str, Any]:
+        """Crawl permitted pages, learn every fetched document and persist if requested."""
+        seeds = [s for s in (seeds or []) if str(s).strip()]
+        if not seeds and not query and not self_seed_queries:
+            raise ValueError("crawl needs at least one seed URL, an arXiv query, or a self-seed query")
+        devourer = SwarmDevourer(
+            user_agent=self.user_agent, max_pages=max_pages, max_depth=max_depth,
+            time_budget=time_budget, max_bytes=max_bytes, default_delay=default_delay,
+            same_domain_only=same_domain, follow_links=follow, allow_private=allow_private,
+            self_seed=self_seed, max_self_seeds=max_self_seeds, max_seeds_per_query=3,
+            seeder=seeder, transport=transport,
+        )
+        learned: list[dict[str, Any]] = []
+        learn_errors: list[dict[str, Any]] = []
+
+        def on_document(doc: dict[str, Any]) -> dict[str, Any]:
+            try:
+                result = self.learn_text(
+                    doc["text"], title=doc.get("title") or doc.get("url", "web document"),
+                    source=doc.get("source", "web"), url=doc.get("url", ""),
+                    extra={"crawl": {
+                        "depth": doc.get("depth"), "kind": doc.get("kind"),
+                        "content_type": doc.get("content_type"), "bytes": doc.get("bytes"),
+                        "truncated": doc.get("truncated"), "fetched_at": doc.get("fetched_at"),
+                        "discovered_via": doc.get("discovered_via"),
+                    }},
+                )
+                learned.append(result)
+            except Exception as exc:  # noqa: BLE001
+                learn_errors.append({"url": doc.get("url", ""), "error": f"{type(exc).__name__}: {exc}"})
+            return {"follow": follow}
+
+        report = await devourer.crawl(seeds, on_document=on_document, query=query,
+                                      self_seed_queries=self_seed_queries, self_seed=self_seed,
+                                      max_pages=max_pages, max_depth=max_depth, time_budget=time_budget)
+        self.meta["counters"]["crawl_sessions"] = int(self.meta["counters"].get("crawl_sessions", 0)) + 1
+        self.meta["last_crawl"] = {
+            "at": utc_now(), "pages_fetched": report["pages_fetched"], "pages_skipped": report["pages_skipped"],
+            "elapsed_s": report["elapsed_s"], "truncated": report["truncated"],
+            "seed_queries": report["seed_queries"], "self_seeds": report["self_seeds"],
+            "queries": [q.get("query", "") for q in report["seed_queries"]],
+        }
+        report["learned"] = learned
+        report["learn_errors"] = learn_errors
+        report["saved"] = self.save() if (save and learned) else None
+        return report
+
+    def crawl_sync(self, seeds: Iterable[str] | None = None, query: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        import asyncio
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(self.crawl(seeds, query=query, **kwargs))
+        raise RuntimeError("crawl_sync cannot run inside an active event loop; await engine.crawl(...) instead")
+
+    # ------------------------------------------------------------------ retrieval / QA
+    def _try_skill_call(self, question: str) -> dict[str, Any] | None:
+        m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)", question)
+        if not m:
+            return None
+        name, inner = m.group(1), m.group(2).strip()
+        if self.skills.get(name) is None:
+            return None
+        try:
+            literal = f"({inner}{',' if inner and not inner.rstrip().endswith(',') else ''})"
+            parsed = ast.literal_eval(literal)
+            args = list(parsed) if isinstance(parsed, tuple) else [parsed]
+        except Exception as exc:  # noqa: BLE001
+            return {"skill": name, "ok": False, "error": f"could not parse arguments: {exc}", "args": None}
+        result = self.skills.run(name, args)
+        self.meta["counters"]["skill_runs"] = int(self.meta["counters"].get("skill_runs", 0)) + 1
+        return {"skill": name, "args": args, **result}
+
+    def ask(self, question: str, limit: int = 5, include_associations: bool = True) -> dict[str, Any]:
+        """Grounded retrieval over claims, documents, skills, causal chains and Hebbian recall."""
+        question = normalize_ws(question)
+        if not question:
+            raise ValueError("question is empty")
+        limit = max(1, min(int(limit), 20))
+        self.meta["counters"]["questions"] = int(self.meta["counters"].get("questions", 0)) + 1
+
+        skills_before = len(self.skills.list())
+        execution = self._try_skill_call(question)
+
+        claims = self.hg.search_claims(question, limit=limit)
+        docs = self.hg.search_documents(question, limit=min(3, limit), snippet_chars=360)
+        lex_nodes = [
+            (node, score) for node, score in self.hg.search_nodes(question, limit=limit, kinds=("concept", "skill"))
+            if not node["label"].startswith("language:")
+        ]
+        hdc_nodes = [
+            (node, sim) for node, sim in self.hg.search_hdc(
+                question, limit=limit, kinds=("concept", "skill", "document"), min_similarity=0.08,
+            )
+            if not node["label"].startswith("language:")
+        ]
+
+        # Bounded causal closure rooted at the top claim object or best lexical concept.
+        chain: list[dict[str, Any]] = []
+        chain_root: str | None = None
+        roots: list[str] = []
+        if claims:
+            roots.append(claims[0].get("object", ""))
+        roots.extend(node["label"] for node, _ in lex_nodes if node["kind"] == "concept")
+        for root in roots[:3]:
+            if not root:
+                continue
+            closure = self.hg.causal_closure(root, max_depth=2, min_confidence=0.05)
+            if closure:
+                chain = closure[:limit]
+                chain_root = root
+                break
+
+        # Skills explicitly mentioned by name (spaced or with underscores).
+        q_low = question.lower()
+        skill_hits: list[str] = []
+        for rec in self.skills.list():
+            name = rec["name"]
+            if name.lower() in q_low or name.replace("_", " ").lower() in q_low:
+                skill_hits.append(name)
+        if execution and execution.get("skill") not in skill_hits:
+            skill_hits.insert(0, execution["skill"])
+
+        associations: list[dict[str, Any]] = []
+        if include_associations:
+            try:
+                associations = self.hebbian.recall(question, topn=min(6, limit + 2), threshold=0.005)
+            except Exception:  # noqa: BLE001
+                associations = []
+
+        concepts: list[dict[str, Any]] = []
+        seen_labels: set[str] = set()
+        for node, score in lex_nodes:
+            if node["kind"] == "concept" and node["label"].lower() not in seen_labels:
+                seen_labels.add(node["label"].lower())
+                concepts.append({"label": node["label"], "lexical_score": round(float(score), 3)})
+        hdc_neighbors = [
+            {"label": node["label"], "kind": node["kind"], "similarity": round(float(sim), 4)}
+            for node, sim in hdc_nodes[:limit]
+        ]
+
+        sources: list[dict[str, Any]] = []
+        seen_src: set[str] = set()
+
+        def add_source(title: str, url: str, source: str, doc_id: str, snippet: str) -> None:
+            key = (doc_id or "") + "|" + (url or "") + "|" + (title or "")
+            if key in seen_src:
+                return
+            seen_src.add(key)
+            sources.append({"title": title, "url": url, "source": source, "doc_id": doc_id,
+                            "snippet": snippet})
+
+        for claim in claims[:3]:
+            for ev in claim.get("evidence", []):
+                add_source(ev.get("title", ""), ev.get("url", ""), ev.get("source", ""),
+                           ev.get("doc_id", ""), ev.get("sentence", ""))
+        for doc in docs:
+            add_source(doc.get("title", ""), doc.get("url", ""), doc.get("source", ""),
+                       doc.get("doc_id", ""), doc.get("snippet", ""))
+
+        top_conf = float(claims[0]["confidence"]) if claims else 0.0
+        if execution and execution.get("ok"):
+            mode = "skill_execution"
+            answer = f"{execution['skill']}{tuple(execution.get('args') or [])} = {execution.get('value')!r}"
+            confidence = 0.99
+        elif execution and execution.get("skill") and not execution.get("ok"):
+            mode = "skill_execution_failed"
+            answer = f"Skill {execution['skill']} failed: {execution.get('error')}"
+            confidence = 0.0
+        elif claims:
+            top = claims[0]
+            mode = "claim"
+            statement = top["statement"]
+            sentence = (top.get("sentence") or "").strip()
+            same = sentence.lower().strip(" .!?؟") == statement.lower().strip(" .!?؟")
+            answer = statement if (not sentence or same) else f"{statement}. Evidence: {sentence}"
+            confidence = round(min(0.95, 0.3 + 0.55 * top_conf + 0.02 * min(5.0, float(top.get("score", 0.0)))), 3)
+        elif docs:
+            mode = "document"
+            answer = docs[0]["snippet"]
+            confidence = round(min(0.7, 0.25 + 0.03 * float(docs[0].get("score", 0.0))), 3)
+        elif chain:
+            mode = "causal_chain"
+            answer = "Causal path from '" + str(chain_root) + "': " + "; ".join(
+                f"{step['label']} (conf={step['confidence']})" for step in chain[:4]
+            )
+            confidence = round(min(0.6, 0.2 + 0.3 * float(chain[0]["confidence"])), 3)
+        elif associations:
+            mode = "associations"
+            answer = "No direct claim or document matched. Nearest associative terms: " + ", ".join(
+                f"{a['token']} ({a['score']:.3f})" for a in associations[:6]
+            )
+            confidence = 0.15
+        else:
+            mode = "none"
+            answer = "No grounded answer in memory for this question."
+            confidence = 0.0
+
+        return {
+            "question": question,
+            "answer": answer,
+            "mode": mode,
+            "confidence": confidence,
+            "claims": [
+                {
+                    "statement": c["statement"], "subject": c["subject"], "relation": c["relation"],
+                    "object": c["object"], "confidence": c["confidence"], "weight": c["weight"],
+                    "score": round(float(c["score"]), 3), "sentence": c.get("sentence", ""),
+                    "evidence": c.get("evidence", []),
+                }
+                for c in claims
+            ],
+            "documents": docs,
+            "causal_chain": chain,
+            "causal_root": chain_root,
+            "concepts": concepts[:limit],
+            "hdc_neighbors": hdc_neighbors,
+            "skills_mentioned": skill_hits,
+            "skill_execution": execution,
+            "associations": associations,
+            "sources": sources[:6],
+            "skills_in_memory": skills_before,
+            "answer_scope": "grounded_in_stored_documents_and_skills",
+        }
+
+    # ------------------------------------------------------------------ layer 1: BitNet LM
+    def _learned_text(self, limit_chars: int | None = None) -> str:
+        parts: list[str] = []
+        for node in self.hg.nodes.values():
+            if node.get("kind") != "document":
+                continue
+            data = node.get("data", {})
+            text = (data.get("text") or "").strip()
+            if text:
+                parts.append(text)
+        joined = "\n\n".join(parts)
+        if limit_chars is not None and limit_chars > 0:
+            return joined[: int(limit_chars)]
+        return joined
+
+    def train_lm(self, text: str | None = None, files: Iterable[str | Path] | None = None,
+                 steps: int = 400, batch_size: int = 64, lr: float = 3e-3, eval_every: int = 50,
+                 seed: int = 123, val_fraction: float = 0.1, max_bytes: int = 200_000,
+                 fresh: bool = True, progress: Callable[[dict[str, Any]], None] | None = None,
+                 bitnet_config: BitNetConfig | None = None) -> dict[str, Any]:
+        """Train the byte-level FractalBitNet from scratch on a UTF-8 corpus.
+
+        Corpus priority: explicit ``text``, then ``files``, then all learned
+        documents in the hypergraph.  Call :meth:`save` to persist the model.
+        """
+        raw_parts: list[str] = []
+        sources: list[str] = []
+        if text:
+            raw_parts.append(text)
+            sources.append("text")
+        for path in files or []:
+            p = Path(path)
+            if not p.exists():
+                raise FileNotFoundError(f"corpus file not found: {p}")
+            raw_parts.append(p.read_text(encoding="utf-8-sig", errors="replace"))
+            sources.append(str(p))
+        if not raw_parts:
+            learned = self._learned_text()
+            if not learned.strip():
+                raise ValueError("no corpus available: pass text/files or run 'learn' first")
+            raw_parts.append(learned)
+            sources.append("learned_documents")
+        corpus_text = "\n\n".join(part.strip() for part in raw_parts if part.strip())
+        corpus = corpus_text.encode("utf-8")
+        if max_bytes and max_bytes > 0:
+            corpus = corpus[: int(max_bytes)]
+        if len(corpus) < 32:
+            raise ValueError("training corpus is too small (need at least 32 bytes)")
+        if fresh or bitnet_config is not None or not self.bitnet.training_meta:
+            self.bitnet = FractalBitNet(_clone_config(bitnet_config or self.bitnet.config))
+        report = self.bitnet.fit(
+            corpus, steps=max(1, int(steps)), batch_size=max(2, int(batch_size)), lr=float(lr),
+            eval_every=max(1, int(eval_every)), seed=int(seed), val_fraction=float(val_fraction),
+            progress=progress,
+        )
+        self.meta["counters"]["train_runs"] = int(self.meta["counters"].get("train_runs", 0)) + 1
+        self.meta["last_train"] = {
+            "at": utc_now(), "corpus_bytes": len(corpus), "sources": sources,
+            **{k: v for k, v in (self.bitnet.training_meta or {}).items()},
+        }
+        report["corpus_bytes"] = len(corpus)
+        report["corpus_chars"] = len(corpus.decode("utf-8", "ignore"))
+        report["sources"] = sources
+        report["model"] = self.bitnet.stats()
+        return report
+
+    def generate(self, prompt: str = "", max_new_tokens: int = 120, temperature: float = 0.8,
+                 top_k: int = 0, seed: int | None = None, repetition_penalty: float = 1.05) -> dict[str, Any]:
+        text = self.bitnet.generate(
+            prompt, max_new_tokens=int(max_new_tokens), temperature=float(temperature),
+            top_k=int(top_k), seed=seed, repetition_penalty=float(repetition_penalty),
+        )
+        return {
+            "prompt": prompt,
+            "text": text,
+            "max_new_tokens": int(max_new_tokens),
+            "temperature": float(temperature),
+            "top_k": int(top_k),
+            "trained": bool(self.bitnet.training_meta),
+            "training_meta": dict(self.bitnet.training_meta),
+        }
+
+    def generate_text(self, prompt: str = "", **kwargs: Any) -> str:
+        return self.generate(prompt, **kwargs)["text"]
+
+    # ------------------------------------------------------------------ layer 4: invention & skills
+    def invent(self, spec: dict[str, Any], *, register: bool = True, timeout: float = 5.0,
+               max_probes: int = 16, save: bool = True) -> dict[str, Any]:
+        result = self.first_principles.invent(spec, register=register, timeout=timeout, max_probes=max_probes)
+        self.meta["counters"]["invent_calls"] = int(self.meta["counters"].get("invent_calls", 0)) + 1
+        if result.get("status") == "success" and register and save:
+            result["saved"] = self.save()
+        return result
+
+    def run_skill(self, name: str, args: list[Any] | None = None) -> dict[str, Any]:
+        result = self.skills.run(name, list(args or []))
+        if result.get("ok"):
+            self.meta["counters"]["skill_runs"] = int(self.meta["counters"].get("skill_runs", 0)) + 1
+        return result
+
+    def solve_math(self, text: str) -> dict[str, Any]:
+        return self.math.solve(text)
+
+    # ------------------------------------------------------------------ logic
+    def logic_add_fact(self, prop: str, confidence: float = 1.0) -> dict[str, Any]:
+        display = self.logic.add_fact(prop, confidence=confidence, source="user")
+        self._save_logic()
+        return {"added": display, "facts": len(self.logic.facts)}
+
+    def logic_add_rule(self, text: str, confidence: float = 1.0) -> dict[str, Any]:
+        rule = self.logic.parse_rule(text, confidence=confidence)
+        self._save_logic()
+        return {"rule": rule, "rules": len(self.logic.rules)}
+
+    def logic_add_file(self, path: str | Path) -> dict[str, Any]:
+        p = Path(path)
+        if not p.exists():
+            raise FileNotFoundError(f"logic file not found: {p}")
+        facts_added = 0
+        rules_added = 0
+        for raw in p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            low = line.lower()
+            is_rule = ("->" in line or "=>" in line or "→" in line or "⟹" in line
+                       or low.startswith(("if ", "when ")) or line.startswith("إذا "))
+            if is_rule:
+                self.logic.parse_rule(line)
+                rules_added += 1
+            else:
+                if self.logic.add_fact(line):
+                    facts_added += 1
+        self._save_logic()
+        return {"facts_added": facts_added, "rules_added": rules_added,
+                "file": str(p), "facts": len(self.logic.facts), "rules": len(self.logic.rules)}
+
+    def logic_query(self, goal: str) -> dict[str, Any]:
+        result = self.logic.entails(goal, auto_chain=True)
+        self._save_logic()
+        return result
+
+    def logic_list(self) -> dict[str, Any]:
+        facts = [
+            {"prop": f["prop"], "confidence": f["confidence"], "source": f.get("source", ""),
+             "derived": f.get("proof") is not None}
+            for f in self.logic.facts.values()
+        ]
+        return {"facts": facts, "rules": [dict(r) for r in self.logic.rules]}
+
+    def logic_reset(self) -> dict[str, Any]:
+        self.logic = LogicEngine()
+        if self.logic_path.exists():
+            self.logic_path.unlink()
+        return {"reset": True}
+
+    # ------------------------------------------------------------------ metrics & verification
+    def bench(self, rows: int = 4096, cols: int = 4096, iterations: int = 50) -> dict[str, Any]:
+        kernel_report = self.kernel.benchmark(rows=int(rows), cols=int(cols), iterations=int(iterations))
+        return {
+            "kernel": kernel_report,
+            "numba": bool(NUMBA_AVAILABLE),
+            "cpu_count": os.cpu_count(),
+            "platform": platform.platform(),
+            "python": sys.version.split()[0],
+            "numpy": np.__version__,
+            "bitnet": self.bitnet.stats(),
+            "footprint_bytes": dir_size(self.home),
+            "limit_bytes": self.limit_bytes,
+        }
+
+    def status(self) -> dict[str, Any]:
+        used = dir_size(self.home)
+        sizes = self._sizes()
+        hg_stats = self.hg.stats()
+        sklearn = self.skills.stats()
+        return {
+            "name": APP_NAME,
+            "version": VERSION,
+            "home": str(self.home),
+            "loaded_from_disk": dict(self.loaded),
+            "budget": {
+                "used_bytes": used,
+                "used_human": human_bytes(used),
+                "limit_bytes": self.limit_bytes,
+                "limit_human": human_bytes(self.limit_bytes),
+                "used_fraction": round(used / max(1, self.limit_bytes), 6),
+                "within_budget": used <= self.limit_bytes,
+            },
+            "files": sizes,
+            "hypergraph": hg_stats,
+            "hebbian": self.hebbian.stats(),
+            "skills": sklearn,
+            "bitnet": {**self.bitnet.stats(), "trained": bool(self.bitnet.training_meta)},
+            "logic": {
+                "facts": len(self.logic.facts),
+                "rules": len(self.logic.rules),
+                "derived_facts": sum(1 for f in self.logic.facts.values() if f.get("proof") is not None),
+            },
+            "kernel": {"numba": bool(NUMBA_AVAILABLE), "device": "cpu"},
+            "meta": {
+                "created": self.meta.get("created"),
+                "updated": self.meta.get("updated"),
+                "counters": self.meta.get("counters", {}),
+                "last_crawl": self.meta.get("last_crawl"),
+                "last_train": self.meta.get("last_train"),
+            },
+        }
+
+    def verify(self) -> dict[str, Any]:
+        """Run artifact integrity and invariant checks (round-trips, kernel, sandbox)."""
+        checks: list[dict[str, Any]] = []
+
+        def add(name: str, passed: bool, detail: str = "") -> None:
+            checks.append({"name": name, "passed": bool(passed), "detail": str(detail)})
+
+        used = dir_size(self.home)
+        add("budget_within_limit", used <= self.limit_bytes,
+            f"{human_bytes(used)} / {human_bytes(self.limit_bytes)}")
+
+        # Hypergraph serialisation round-trip.
+        try:
+            blob = self.hg.dumps(level=3)
+            clone = CausalHypergraph(hdc=HDC(dim=self.hdc.dim))
+            clone.loads(blob)
+            ok = len(clone.nodes) == len(self.hg.nodes) and len(clone.edges) == len(self.hg.edges)
+            add("hypergraph_roundtrip", ok,
+                f"nodes={len(clone.nodes)} edges={len(clone.edges)} blob={human_bytes(len(blob))}")
+        except Exception as exc:  # noqa: BLE001
+            add("hypergraph_roundtrip", False, f"{type(exc).__name__}: {exc}")
+
+        # Hebbian serialisation round-trip (int8 quantised weights).
+        try:
+            hb_blob = self.hebbian.dumps(level=3)
+            hb_clone = HebbianMemory(dim=self.hebbian.dim, active=self.hebbian.active)
+            hb_clone.loads(hb_blob)
+            delta = float(np.max(np.abs(hb_clone.weights - self.hebbian.weights))) if self.hebbian.weights.size else 0.0
+            ok = (hb_clone.observations == self.hebbian.observations
+                  and hb_clone.tokens_seen == self.hebbian.tokens_seen and delta <= 0.01)
+            add("hebbian_roundtrip", ok,
+                f"observations={hb_clone.observations} max_weight_delta={delta:.5f} blob={human_bytes(len(hb_blob))}")
+        except Exception as exc:  # noqa: BLE001
+            add("hebbian_roundtrip", False, f"{type(exc).__name__}: {exc}")
+
+        # BitNet serialisation round-trip (bit-exact forward pass).
+        try:
+            rng = np.random.default_rng(7)
+            x = rng.integers(0, 256, size=(4, self.bitnet.config.context), dtype=np.int64)
+            logits_a = self.bitnet.forward(x, training=False)
+            bn_clone = FractalBitNet.loads(self.bitnet.dumps(level=3))
+            logits_b = bn_clone.forward(x, training=False)
+            diff = float(np.max(np.abs(logits_a - logits_b)))
+            add("bitnet_roundtrip", diff <= 1e-6, f"max_logit_delta={diff:.2e} blob={human_bytes(len(self.bitnet.dumps(level=3)))}")
+        except Exception as exc:  # noqa: BLE001
+            add("bitnet_roundtrip", False, f"{type(exc).__name__}: {exc}")
+
+        try:
+            bn = self.bitnet.stats()
+            expected_virtual = 512 * 256 + 512 * 512 + 256 * 512
+            ok = (bn["virtual_binary_weights"] == expected_virtual
+                  and bn["stored_sign_bits"] == 3 * 64 * 64
+                  and bn["fractal_compression_ratio"] == round(expected_virtual / (3 * 64 * 64), 2))
+            add("bitnet_topology", ok,
+                f"virtual={bn['virtual_binary_weights']} stored_bits={bn['stored_sign_bits']} "
+                f"ratio={bn['fractal_compression_ratio']}x")
+        except Exception as exc:  # noqa: BLE001
+            add("bitnet_topology", False, f"{type(exc).__name__}: {exc}")
+
+        # XNOR-popcount kernel vs exact integer reference through both code paths.
+        try:
+            rng = np.random.default_rng(11)
+            rows, cols = 96, 256
+            x_bits = (rng.random((1, cols)) < 0.5)
+            w_bits = (rng.random((rows, cols)) < 0.5)
+            xp, nbits = pack_bit_rows(x_bits)
+            wp, _ = pack_bit_rows(w_bits)
+            ref = ((2 * x_bits.astype(np.int32) - 1) @ (2 * w_bits.astype(np.int32) - 1).T)[0].astype(np.float32)
+            old = self.kernel.use_numba
+            try:
+                self.kernel.use_numba = bool(NUMBA_AVAILABLE)
+                fast = self.kernel.xnor_gemv(xp[0], wp, nbits)
+                self.kernel.use_numba = False
+                slow = self.kernel.xnor_gemv(xp[0], wp, nbits)
+            finally:
+                self.kernel.use_numba = old
+            d_fast = float(np.max(np.abs(fast - ref)))
+            d_slow = float(np.max(np.abs(slow - ref)))
+            add("xnor_kernel_equivalence", d_fast == 0.0 and d_slow == 0.0,
+                f"max_abs_diff numba={d_fast} numpy={d_slow} vs exact ±1 reference (cols={cols}, rows={rows})")
+        except Exception as exc:  # noqa: BLE001
+            add("xnor_kernel_equivalence", False, f"{type(exc).__name__}: {exc}")
+
+        # Sandbox policy and execution.
+        try:
+            bad = static_check("import os\ndef f(x):\n    return os.getcwd()\n")
+            good = static_check("def f(x):\n    return x + 1\n")
+            add("sandbox_static_policy", bool(bad) and not good, f"rejected_bad={bool(bad)} allowed_good={not good}")
+        except Exception as exc:  # noqa: BLE001
+            add("sandbox_static_policy", False, f"{type(exc).__name__}: {exc}")
+        try:
+            rep = self.sandbox.run("def probe(x):\n    return x * 3\n", "probe", [{"args": [14]}], repeat=1)
+            val = rep["results"][0].get("value") if rep.get("results") else None
+            add("sandbox_execution", bool(rep.get("ok")) and val == 42, f"value={val!r}")
+        except Exception as exc:  # noqa: BLE001
+            add("sandbox_execution", False, f"{type(exc).__name__}: {exc}")
+
+        # Installed skills integrity.
+        try:
+            bad_skills: list[str] = []
+            records = self.skills.list()
+            for rec in records:
+                code = self.skills.load_code(rec["name"]) or ""
+                if static_check(code) or f"def {rec['name']}(" not in code:
+                    bad_skills.append(rec["name"])
+            add("skills_integrity", not bad_skills,
+                f"skills={len(records)} invalid={bad_skills}")
+        except Exception as exc:  # noqa: BLE001
+            add("skills_integrity", False, f"{type(exc).__name__}: {exc}")
+
+        return {
+            "passed": all(c["passed"] for c in checks),
+            "checks": checks,
+            "verified_at": utc_now(),
+            "counts": {
+                "documents": int(self.hg.stats()["documents"]),
+                "claims": int(self.hg.stats()["claims"]),
+                "skills": len(self.skills.list()),
+                "hebbian_observations": int(self.hebbian.observations),
+                "bitnet_trained": bool(self.bitnet.training_meta),
+            },
+        }

@@ -1,0 +1,74 @@
+Objective
+تطوير «OMEGA-SINGULARITY CORE» في D:\AI MODEL 1 (المرحلة الثانية) فوق وحدات omega_core/ القائمة، مع منع أي نماذج لغوية جاهزة (No GGUF / No external LLM weights)، وبناء محرك لغوي/معرفي يتعلم أي لغة ذاتيًا من الصفر عبر الزحف، ضمن ميزانية $0، CPU-only على 16GB RAM بلا GPU، حجم إجمالي ≤ 1GB، واختبارات pytest كاملة.
+Requirements
+المرحلة الثانية — 4 وحدات:
+omega_core/language/universal_learner.py: Zero-Hardcoded-Grammar بثلاث خوارزميات: (أ) تقطيع إنتروبيا معلوماتية (Branching Entropy) للكلمات/الجذور/السوابق/اللواحق حتى للغات بلا مسافات؛ (ب) محاذاة دلالية عبر اللغات بـ HDC 4096-bit + Hebbian لمطابقة متجهات السياق بين الكلمات في لغات مختلفة وربطها داخل CausalHypergraph بلا قاموس؛ (ج) مُركِّب جمل Markov-BitNet موجّه بالرسم البياني يرتب العقد/الروابط السببية وفق البنية النحوية المتعلمة ذاتيًا ليصوغ جملة مفهومة بأي لغة يُسأل بها.
+omega_core/swarm/universal_devourer.py: توسيع SwarmDevourer لليلتهم صفحات متعددة اللغات وWikipedia API، ومستودعات GitHub Raw والمحلية (استخراج دوال/أنماط من .py, .js, .html, .sql عبر ast وحفظها كمهارات دائمة)، والكتب/المراجع الضخمة (.txt, .md, .json) بتدفق Streaming دون استهلاك الرام؛ وإضافة أمر omega.py auto-learn لحلقة فضول ذاتية تكتشف مواضيع ولغات جديدة وتزحف إليها.
+omega_core/reasoning/project_architect.py: ترقية ProgramSynthesizer وFirstPrinciplesEngine لبناء مشاريع كاملة متعددة الملفات (--out DIR) تشمل HTML/CSS/JS، خادم FastAPI/SQLite، ومحركات تدقيق مالي/محاسبي، مع فحص أمني وبرمجي تلقائي (ast.parse + فحص ثغرات) قبل التسليم.
+omega.py + tests/test_universal_genesis.py: أوامر learn-lang، devour-repo، auto-learn، build-project؛ واختبارات تثبت تعلّم لغة جديدة من الصفر بلا قواعد مسبقة، ربطها باللغات الأخرى، وبناء مشروع متعدد الملفات بنجاح.
+استمرار القيود: لا ادعاء هزيمة نماذج frontier أو سيادة؛ التحقق يُسمّى «bounded verification»؛ الرد النهائي بالعربية موجز ويوضح ما يعمل والقياسات والحدود بصدق.
+بيئة: Python 3.13.15، numpy 2.5.3، numba 0.68.0، zstandard 0.25.0، sympy 1.14.0، httpx 0.28.1، beautifulsoup4 4.15.0، lxml 6.1.3، pytest 8.4.2، fastapi وuvicorn مثبتان؛ الملفات UTF-8 وتشغيل python -X utf8.
+Decisions
+المرحلة الأولى منجزة (انظر Work State)؛ التفاصيل في README.md.
+قرارات تصميم المرحلة الثانية (لم تُكتب بعد سوى __init__.py):
+استخدام نوع عقدة "lexeme" (وليس "concept") لكلمات المحاذاة مع حواف equivalent_to بينها، حتى لا تُلوّث search_claims أو ask في الاختبارات القائمة؛ node_id = "lex_" + sha1(f"{lang}|{word}")[:16]، والوسم = الكلمة نفسها مع data={"lang", "word"}.
+CausalHypergraph.add_node يقبل node_id مخصصًا؛ الحواف تُخزَّن باتجاه واحد معياري وتُتبع في الاتجاهين في translate_links.
+عدم إضافة مفاتيح جديدة إلى engine.loaded (اختبار test_fresh_engine_status_and_footprint يقارن القاموس كاملًا)؛ تحميل حالة اللغة بشكل منفصل (مثل language.omlg) وعدم تغيير عدد فحوصات engine.verify() (9 ثوابت).
+engine.learn_text يغذّي UniversalLanguageLearner.observe_document افتراضيًا (مع learn_language=True)، والمحاذاة التلقائية تحدث فقط عند وجود topic مشترك أو pair_with (حتى لا تتأثر اختبارات learn ثنائية اللغة القائمة)؛ engine.crawl سيستخدم UniversalDevourer (فئة فرعية من SwarmDevourer) ويمرر lang_hint/topic من الوثائق.
+المهارات: دوال Python النقية التي تجتاز static_check + فحص استقلالية (لا مراجع عالمية undefined) وتُحمَّل في Sandbox.run(code, name, []) تُثبَّت في SkillRegistry؛ بقية الأكواد (JS/HTML/SQL وأنماط Python غير الآمنة) تُسجَّل كعقد "code_pattern" دائمة في الـ hypergraph حتى لا تكسر skills_integrity في verify (الذي يفحص كل سجلات SkillRegistry).
+WikipediaClient قابل للحقن بـ httpx.MockTransport وbase_url قابل للتخصيص (مثل https://{lang}.wikipedia.org) لدعم اختبار CLI عبر سيرفر loopback.
+تقسيم الجمل في وحدة اللغة يدعم علامات الترقيم CJK ([.!?؟۔。！？]) لأن memory.text.split_sentences لا تشمل "۔/。" المناسبة.
+build-project في CLI: إن لم يُمرَّر --home ولا توجد rule specs، يستخدم ProjectArchitect مباشرة دون إنشاء omega_data؛ مع --home يستخدم engine.build_project ويحفظ.
+تصميم الخوارزميات (مُختبر مبدئيًا في سكربتات مؤقتة خارج المشروع):
+التقطيع بلا مسافات: كشف اللغة غير المسافية إحصائيًا من الرموز المفصولة بمسافات (ws_tokens وعدد أحرف السكربت؛ غير مسافي إذا المتوسط ≥ 8)؛ ثم اكتشاف كلمات مرشحة = سلاسل فرعية بتكرار ≥ 2 وإنتروبيا تفرّع يسار/يمين ≥ 0.25؛ ثم Viterbi/DP بأقصى حاصل ضرب احتمالي (unigram) مع أحرف مفردة كاحتياط. النموذج الأولي أعطى تقطيعًا جيدًا: 人工智能 / 推动 / 经济发展 / 科技创新 / 文化 / 促进 / 连接 (الكلمات النادرة/ذات السياق الأحادي تنقسم لحروف وهذا متوقع وصادق).
+المحاذاة عبر اللغات: متجه سياق لكل كلمة = bundle موزون (HDC 4096) لرموز السياق في نافذة ±4 بوزن 1/sqrt(|d|) + رموز بنيوية (sent:{si} بوزن 0.5، rp:{bucket} بوزن 0.7، topic:{topic} بوزن 0.4 عند وجوده)؛ تجميع مرجّح لكل كلمة/وثيقة ثم دمج مع السابق؛ المحاذاة = mutual-best مع عتبة تشابه (~0.2–0.25) وهامش (~0.025) بين الأفضل والثاني؛ النموذج الأولي على نصوص متوازية إنجليزية/عربية/صينية (بوجود مراسي مشتركة مثل H2O, 100, 4, 70) أعطى تشابهًا صحيحًا: water↔الماء=0.75–0.79، boils↔يغلي/沸腾، plants↔النباتات، ice↔الجليد مع mutual-best نظيف؛ يُعزَّز بـ hebbian.observe([wa, wb]) وequivalent_to في الـ hypergraph؛ الترجمة المتعدية عبر BFS بعمق 2 (ع↔EN↔ZH).
+المُركِّب: GrammarModel لكل لغة (unigram/bigram/start/end/علامات نهاية الجملة/spaced من نسبة الفجوات البيضاء) + تصنيف كلمات توزيعي (k-means على متجهات سياق يسار/يمين hash 32-بعد بـ numpy) لانتقالات الأصناف (backoff: 0.5 bigram + 0.3 class-bigram + 0.2 unigram)؛ استخراج relation_surfaces[lang][relation] من الرموز الواقعة بين الموضوع والمفعول في جمل الأدلة عند استخراج المطالب بـ extract_claims؛ MarkovBitNetComposer يجري beam search على أجزاء (subject, relation, object) مع إمكانية إدخال connectors متعلمة بعقوبة، ويعيد ترتيبها وفق النموذج، ويدمج اختياريًا bitnet_byte_score (متوسط log-prob للبايتات عبر FractalBitNet.forward عند وجود training_meta)؛ answer(question) يكشف لغة السؤال بمطابقة مفرداته مع مفردات اللغات المتعلمة، يوسّع الاستعلام بالترجمات عبر المحاذاة، يسترجع claims/مستندات، ثم يصوغ الجملة باللغة المطلوبة.
+الحفظ: language.omlg بترويسة MAGIC = b"OMLG1" + zstd(JSON) يحوي: إحصائيات EntropySegmenter (مع حدود للتقليم)، لكل لغة: word_vectors (b64 لـ 512 بايت/كلمة، بحد أعلى ~1200/لغة)، docs_meta للوثائق المواضيعية (جمل مُقطّعة للـ cooc/الربط المستقبلي)، relation_surfaces، نموذج GrammarModel (unigram/bigram/start/end/punct/gaps)، alignments وقائمة pairings.
+التدفق للكتب الضخمة: iter_file_chunks + ماسح JSON تدريجي للسلاسل النصية (JSONL/كائنات كبيرة)؛ تغذية language.learn_text + hebbian.observe + استخراج claims دون تحميل الملف كاملًا؛ حفظ مستند ملخص/دفعات محدودة حسب الحجم.
+Work State
+Completed
+المرحلة الأولى كاملة: pytest → 71 passed (29.40s)، omega.py demo ok، bench ~19 GOP/s، verify 9/9؛ تنظيف المشروع من الحالة والكاشات.
+تشغيل تحقق سريع حديث: tests/test_memory.py tests/test_hebbian.py → 10 passed في 0.30s؛ تأكيد وجود fastapi/uvicorn.
+نماذج أولية خارج المشروع في C:\Users\USER\AppData\Local\Temp\opencode\ (proto_seg.py, proto_seg2.py, proto_seg3.py, proto_align.py) لمعايرة التقطيع والمحاذاة.
+قراءة وتحليل كل الملفات القائمة المطلوبة: omega.py, engine.py, hypergraph.py, hebbian.py, hdc.py, text.py, crawler.py, extract_web.py, sandbox.py, sandbox_worker.py, registry.py, first_principles.py, fractal_bitnet.py (أجزاء), demo.py, config.py, utils.py, tests/conftest.py, tests/test_engine.py, tests/test_cli_demo.py, pyproject.toml, requirements.txt.
+إنشاء omega_core/language/__init__.py (تصدير EntropySegmenter, GrammarModel, MarkovBitNetComposer, UniversalLanguageLearner, split_sentences_ml).
+ملاحظة: omega_core/New Text Document.txt (246KB ملاحظات عربية عن QAT/LoRA) ملف مستخدم قائم — لا يُحذف/يُعدَّل.
+Active
+كتابة omega_core/language/universal_learner.py (لم يُكتب بعد) ثم اختبار التقطيع/المحاذاة/التركيب فعليًا وتعديل المعاملات.
+بقية وحدات المرحلة الثانية والتعديلات لم تبدأ بعد.
+Blocked
+لا شيء تقنيًا.
+Next Move
+كتابة omega_core/language/universal_learner.py كاملًا وفق التصميم أعلاه: EntropySegmenter (تقطيع DP + سوابق/لواحق + spaced detection + tokenize + vocabulary)، GrammarModel (bigram/class/k-means + connectors)، MarkovBitNetComposer (beam search + compose/compose_report/answer + bitnet_byte_score)، UniversalLanguageLearner (observe_document, _observe_context_vectors, align_docs, _add_alignment, translate_links, translate_word, compose, answer, snapshot/stats, dumps/loads/save/load)؛ ثم اختبار سريع بسكربتات مؤقتة (تقطيع صيني، محاذاة ar/en/zh بجمل متوازية ورموز مثل H2O/100/4/70، تركيب جمل عربية/إنجليزية/صينية من claims).
+كتابة omega_core/swarm/universal_devourer.py: WikipediaClient (REST summary + Action API search/extract/langlinks مع transport/base_url)، CodeExtractor (.py عبر ast + فحص static/standalone/smoke، regex لـ .js/.html/.sql)، UniversalDevourer(SwarmDevourer) (crawl يغذّي learner، devour_wikipedia, ingest_repo محلي/GitHub raw، stream_file/JSON streaming، auto_learn/CuriosityLoop)، وتصديرها في omega_core/swarm/__init__.py.
+كتابة omega_core/reasoning/project_architect.py: ProjectArchitect.build(project_type="finance_audit", out_dir, name=..., spec=...) يولّد README/requirements/backend(__init__.py, db.py, audit.py, main.py FastAPI+SQLite)/frontend(index.html, styles.css, app.js)/tests/test_audit.py/custom_rules.py، وscan_project (ast.parse + فحص ثغرات Python/JS/HTML/SQL وتقرير findings/severity/ok)؛ إضافة project_plan/rule helpers إلى synthesizer.py وbuild_project إلى first_principles.py دون كسر الاختبارات.
+تعديل omega_core/runtime/engine.py: self.language, self.language_path = home/"language.omlg", تحميل/حفظ مع الميزانية و_sizes, status["language"], learn_text(..., learn_language=True, topic=None, lang_hint=None), learn_language_text, compose/language_answer (دمج bitnet)، crawl عبر UniversalDevourer, learn_stream/ingest_book, devour_repo, auto_learn, build_project, عدّادات جديدة في _default_meta (مثل language_docs, repo_devours, auto_learn_runs, build_project_calls).
+تعديل omega.py: أوامر learn-lang, devour-repo, auto-learn, build-project بنفس نمط parents=[common], طباعة status لسطر اللغة، ورسائل error:/خروج 1؛ تحديث pyproject.toml (إضافة omega_core.language).
+كتابة tests/test_universal_genesis.py: تقطيع صيني/ياباني بلا مسافات، تعلّم لغة مصطنعة/عربية/إنجليزية بلا قواعد، محاذاة ar/en/zh عبر topic مشترك داخل hypergraph + Hebbian recall، تركيب جملة/إجابة بلغة السؤال، devour-repo محلي (دوال Python آمنة تُثبَّت كمهارة قابلة للتشغيل + JS/HTML/SQL patterns + unsafe مستبعد)، streaming لكتاب كبير مع قياس ذاكرة محدودة، Wikipedia API وauto-learn عبر MockTransport وسيرفر loopback لاختبار CLI، build-project + ast/security فحص، أوامر CLI الجديدة؛ ثم تشغيل pytest الكامل + demo + verify والتأكد من عدم إنشاء omega_data/كاشات.
+تحديث README.md بالمرحلة الثانية والقياسات والحدود بصدق، والرد النهائي بالعربية موجزًا.
+Relevant Files
+D:\AI MODEL 1\omega_core\language\universal_learner.py: الوحدة الأساسية المطلوب كتابتها (غير موجودة بعد).
+D:\AI MODEL 1\omega_core\language\__init__.py: أُنشئ ويستورد الرموز الخمسة من universal_learner.py.
+D:\AI MODEL 1\omega_core\runtime\engine.py: نقطة الدمج (learn_text, crawl, save, status, _sizes, loaded, verify يجب أن تبقى 9 فحوصات).
+D:\AI MODEL 1\omega_core\swarm\crawler.py: SwarmDevourer/ArxivSeeder أساس UniversalDevourer.
+D:\AI MODEL 1\omega_core\swarm\extract_web.py: extract_content/canonicalize_url/RobotsPolicy/ACCEPT_HEADER.
+D:\AI MODEL 1\omega_core\memory\hypergraph.py: CausalHypergraph (add_node بـ node_id, add_hyperedge, add_claim, search_claims يشترط concept endpoints, dumps/loads).
+D:\AI MODEL 1\omega_core\learning\hebbian.py: HebbianMemory.observe/recall (يتجاهل التوكنات <2 حرفًا وSTOPWORDS)، dumps/loads.
+D:\AI MODEL 1\omega_core\memory\hdc.py: HDC(dim=4096) (vector/bind/bundle/permute/similarity/pack/unpack).
+D:\AI MODEL 1\omega_core\memory\text.py: extract_claims, detect_scripts, tokenize, STOPWORDS, split_sentences (لا يشمل "۔/。").
+D:\AI MODEL 1\omega_core\skills\registry.py: SkillRegistry.install (static_check + def name(), run, list, load_code.
+D:\AI MODEL 1\omega_core\reasoning\sandbox.py + sandbox_worker.py: static_check, Sandbox.run (مع cases=[] يعيد ok=True, function_found=True إن حُمّل الكود).
+D:\AI MODEL 1\omega_core\reasoning\first_principles.py + synthesizer.py: invent, ProgramSynthesizer.generate(spec), public_task (للتوسعة).
+D:\AI MODEL 1\omega.py: CLI كامل (إضافة الأوامر الجديدة).
+D:\AI MODEL 1\tests\test_engine.py + tests\test_cli_demo.py + tests\conftest.py: قيود عدم الكسر (9 فحوصات verify، loaded_from_disk 5 مفاتيح، claim_edges == claims_extracted، demo 11 خطوة، fixture local_site).
+D:\AI MODEL 1\pyproject.toml: إضافة omega_core.language إلى packages.
+Important Context
+OmegaEngine.save() يحفظ hypergraph/hebbian/bitnet/logic/meta؛ verify() يتوقع 9 فحوصات بالضبط وloaded_from_disk 5 مفاتيح بالضبط؛ test_budget_is_enforced بـ limit_bytes=3000 يتوقع BudgetExceeded (الحجم الافتراضي ~4036 بايت).
+ask() يستخدم search_claims/search_nodes(kinds=("concept","skill"))/search_hdc(kinds=("concept","skill","document"))؛ لذا عقد lexeme وحواف equivalent_to بينها آمنة ولا تظهر كمطالب.
+CausalHypergraph.add_hyperedge يدمج الحواف المكررة حسب evidence (doc_id, sentence, source) ويجمع الثقة noisy-OR؛ causal_closure يتجاهل العلاقات غير السببية عند causal_only=True.
+HDC.encode_text يقسّم بـ [\w]+ فيعطي الكتل الصينية كتوكن واحد — وحدة اللغة يجب أن توفر التقطيع.
+extract_claims يدعم الإنجليزية والعربية فقط؛ للتكوين الصيني يُعتمد على ترجمة المطالب/الكلمات عبر المحاذاة (transitive) أو relation_surfaces من لغات أخرى.
+HebbianMemory._clean_tokens يتجاهل التوكنات ذات الحرف الواحد (مثل «水») ويستبعد STOPWORDS؛ للحفاظ على ارتباط Hebbian استخدم كلمات ≥2 حرف في الاختبارات أو وثّق الحد.
+omega.main يلتقط BudgetExceeded, FileNotFoundError, ValueError, JSONDecodeError ويطبع error: ... ويعيد 1؛ common parser يستخدم default=argparse.SUPPRESS للـ --home/--json.
+SwarmDevourer يحظر العناوين الخاصة افتراضيًا (allow_private=False)، ويحترم robots، ويستبعد المحتوى الثنائي/الأقصر من 40 حرفًا؛ on_document قد يكون async؛ crawl_sync متاح خارج الحلقة.
+لاختبارات لا تُنشئ كاشات: PYTHONDONTWRITEBYTECODE=1, NUMBA_CACHE_DIR=$env:TEMP\omega_numba_cache, python -X utf8 -m pytest -q -p no:cacheprovider؛ لا تُترك ملفات حالة/كاشات داخل المشروع.

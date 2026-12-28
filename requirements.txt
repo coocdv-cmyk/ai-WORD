@@ -1,0 +1,8 @@
+# OMEGA-SINGULARITY CORE runtime dependencies (all open source, CPU only, zero paid APIs)
+numpy>=2.0
+numba>=0.60
+zstandard>=0.22
+sympy>=1.13
+httpx>=0.27
+beautifulsoup4>=4.12
+lxml>=5.0

@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omega-singularity-core"
+version = "1.0.0"
+description = "Compact CPU-only neuro-symbolic reasoning core: FractalBitNet, HDC/Hebbian memory, sandboxed program synthesis, 1-bit XNOR-popcount kernel."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "numba>=0.60",
+    "zstandard>=0.22",
+    "sympy>=1.13",
+    "httpx>=0.27",
+    "beautifulsoup4>=4.12",
+    "lxml>=5.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+omega = "omega:main"
+
+[tool.setuptools]
+packages = [
+    "omega_core",
+    "omega_core.learning",
+    "omega_core.memory",
+    "omega_core.neural",
+    "omega_core.reasoning",
+    "omega_core.runtime",
+    "omega_core.skills",
+    "omega_core.swarm",
+]
+py-modules = ["omega"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
