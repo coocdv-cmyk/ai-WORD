@@ -50,13 +50,14 @@ DEFAULT_USER_AGENT = "OmegaSingularityBot/1.0 (https://github.com/coocdv-cmyk/ai
 
 
 class NightlyDevourerDaemon:
-    def __init__(self, engine: Any, *, hours: float = 12.0, checkpoint_mins: float = 15.0,
-                 checkpoint_docs: int = 50, max_home_fraction: float = 0.90,
+    def __init__(self, engine: Any, *, hours: float = 12.0, checkpoint_mins: float = 10.0,
+                 checkpoint_docs: int = 200, max_home_fraction: float = 0.90,
                  curriculum: list[dict[str, str]] | None = None,
                  repos: list[str] | None = None,
                  wiki_base_url: str | None = None, transport: Any = None,
                  sleep_fn: Callable[[float], None] | None = None,
-                 max_runs: int | None = None):
+                 max_runs: int | None = None,
+                 train_steps_per_checkpoint: int = 50):
         self.engine = engine
         self.hours = float(hours)
         self.checkpoint_mins = float(checkpoint_mins)
@@ -68,6 +69,7 @@ class NightlyDevourerDaemon:
         self.transport = transport
         self.sleep_fn = sleep_fn or time.sleep
         self.max_runs = max_runs
+        self.train_steps_per_checkpoint = max(0, int(train_steps_per_checkpoint))
 
     def _home_bytes(self) -> int:
         try:
@@ -94,15 +96,35 @@ class NightlyDevourerDaemon:
             result["after_bytes"] = self._home_bytes()
         return result
 
+    def _auto_train(self) -> dict[str, Any]:
+        steps = int(getattr(self, "train_steps_per_checkpoint", 0) or 0)
+        if steps <= 0:
+            return {"ok": False, "skipped": "disabled"}
+        try:
+            text = self.engine._learned_text(limit_chars=120_000)
+        except Exception:
+            text = ""
+        if not text or len(text.strip()) < 64:
+            return {"ok": False, "skipped": "no_text"}
+        try:
+            # bounded/lightweight: small batch and few steps
+            report = self.engine.train_lm(text=text, steps=steps, batch_size=32, lr=3e-3,
+                                          eval_every=max(steps, 1), seed=123, val_fraction=0.1,
+                                          max_bytes=120_000, fresh=False)
+            return {"ok": bool(report.get("ok", True)), "steps": steps, "final_loss": report.get("final_loss"), "train_bytes": report.get("train_bytes")}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def _checkpoint(self, reason: str) -> dict[str, Any]:
         guard = self._storage_guard()
+        train = self._auto_train()
         saved = None
         error = None
         try:
             saved = self.engine.save()
         except Exception as exc:
             error = str(exc)
-        return {"reason": reason, "saved": saved, "error": error, "guard": guard, "at": utc_now()}
+        return {"reason": reason, "saved": saved, "error": error, "guard": guard, "train": train, "at": utc_now()}
 
     def _consolidate_skills(self) -> dict[str, Any]:
         builtins = {
@@ -221,12 +243,24 @@ class NightlyDevourerDaemon:
             source_used = "wikipedia"
             try:
                 dev = UniversalDevourer(user_agent=getattr(self.engine, "user_agent", DEFAULT_USER_AGENT), transport=self.transport)
-                wiki = dev.devour_wikipedia(topics=[topic], lang=lang, include_langlinks=True,
-                                            on_document=lambda doc, topic=topic: self._learn_doc(doc, topic=topic),
-                                            learn=True, max_titles=1, base_url=self.wiki_base_url)
+                wiki = dev.devour_wikipedia_bulk(topics=[topic], languages=[lang], per_topic=25,
+                                                 on_document=lambda doc, topic=topic: self._learn_doc(doc, topic=topic),
+                                                 learn=True, base_url=self.wiki_base_url)
                 raw_fetched = (wiki or {}).get("fetched")
                 fetched = len(raw_fetched) if isinstance(raw_fetched, list) else int(raw_fetched or 0)
                 wiki_errors = list((wiki or {}).get("errors") or [])
+                # fallback to single-title mode when bulk yields nothing
+                if fetched == 0:
+                    wiki2 = dev.devour_wikipedia(topics=[topic], lang=lang, include_langlinks=True,
+                                                 on_document=lambda doc, topic=topic: self._learn_doc(doc, topic=topic),
+                                                 learn=True, max_titles=1, base_url=self.wiki_base_url)
+                    raw2 = (wiki2 or {}).get("fetched")
+                    fetched2 = len(raw2) if isinstance(raw2, list) else int(raw2 or 0)
+                    if fetched2 > 0:
+                        wiki = wiki2
+                        fetched = fetched2
+                    for err in ((wiki2 or {}).get("errors") or []):
+                        wiki_errors.append(err)
                 for err in wiki_errors:
                     errors.append({"at": utc_now(), "topic": topic, "lang": lang, "source": "wikipedia", "error": str(err)})
                     last_error = str(err)

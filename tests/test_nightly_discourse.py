@@ -84,7 +84,7 @@ def test_nightly_devourer_mock_transport_checkpoint_and_storage_guard(tmp_path: 
     engine.limit_bytes = 1024 * 1024  # 1MB tiny test limit to force guard
     daemon = NightlyDevourerDaemon(engine, hours=0.0005, checkpoint_mins=0.0001, checkpoint_docs=1,
                                    max_home_fraction=0.0, transport=transport, wiki_base_url="https://example.test",
-                                   sleep_fn=lambda s: None, max_runs=3)
+                                   sleep_fn=lambda s: None, max_runs=3, train_steps_per_checkpoint=0)
     report = daemon.run()
     assert report["ok"] is True
     assert report["runs"] >= 1
@@ -102,7 +102,7 @@ def test_nightly_devourer_surfaces_http_errors(tmp_path: Path):
     seen = []
     daemon = NightlyDevourerDaemon(engine, hours=0.0005, checkpoint_mins=1.0, checkpoint_docs=10,
                                    max_home_fraction=0.9, transport=transport, wiki_base_url="https://example.test",
-                                   sleep_fn=lambda s: None, max_runs=2)
+                                   sleep_fn=lambda s: None, max_runs=2, train_steps_per_checkpoint=0)
     report = daemon.run(on_progress=lambda info: seen.append(info))
     assert report["ok"] is True
     assert report["runs"] == 2
@@ -133,14 +133,15 @@ def test_nightly_devourer_multilang_en_ar_zh_no_typeerror(tmp_path: Path):
                 return httpx.Response(200, json={"query": {"search": [{"title": t, "snippet": t}]}})
             if params.get("prop") == "langlinks":
                 return httpx.Response(200, json={"query": {"pages": {"1": {"langlinks": [{"lang": "en", "*": "Topic"}, {"lang": "ar", "*": "?????"}]}}}})
-            title = params.get("titles", "Topic")
+            title = params.get("titles") or params.get("gsrsearch") or params.get("srsearch") or "Topic"
             if lang == "ar":
                 text = "????? ????????? ??? ???. ????? ??? ???? ???????."
             elif lang == "zh":
                 text = "??????????????????"
             else:
                 text = f"{title} is important. It improves understanding."
-            return httpx.Response(200, json={"query": {"pages": {"1": {"pageid": 1, "title": title, "extract": text, "fullurl": f"https://{lang}.wikipedia.org/wiki/{title}"}}}})
+            # handles both normal extract and generator=search bulk
+            return httpx.Response(200, json={"query": {"pages": {"1": {"pageid": 1, "title": title, "extract": text, "fullurl": f"https://{lang}.wikipedia.org/wiki/{title}", "langlinks": [{"lang": "en", "*": "Topic"}]}}}})
         return httpx.Response(404, json={"error": "not found"})
 
     transport = httpx.MockTransport(handler)
@@ -155,7 +156,7 @@ def test_nightly_devourer_multilang_en_ar_zh_no_typeerror(tmp_path: Path):
     daemon = NightlyDevourerDaemon(engine, hours=0.01, checkpoint_mins=60, checkpoint_docs=10,
                                    max_home_fraction=0.9, curriculum=curriculum, transport=transport,
                                    wiki_base_url="https://{lang}.wikipedia.org",
-                                   sleep_fn=lambda s: None, max_runs=4)
+                                   sleep_fn=lambda s: None, max_runs=4, train_steps_per_checkpoint=0)
     report = daemon.run(on_progress=lambda info: seen.append(info))
     assert report["ok"] is True
     assert report["runs"] == 4
@@ -171,7 +172,7 @@ def test_nightly_devourer_swarm_fallback_handles_list_fetched(tmp_path: Path, mo
     engine = OmegaEngine(tmp_path / "home")
     daemon = NightlyDevourerDaemon(engine, hours=0.01, checkpoint_mins=60, checkpoint_docs=10,
                                    transport=None, wiki_base_url="https://example.invalid",
-                                   sleep_fn=lambda s: None, max_runs=1)
+                                   sleep_fn=lambda s: None, max_runs=1, train_steps_per_checkpoint=0)
 
     class FakeSwarm:
         def __init__(self, **kw):

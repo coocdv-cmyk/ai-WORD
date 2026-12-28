@@ -43,7 +43,7 @@ from ..config import (
 from ..learning.hebbian import HebbianMemory
 from ..memory.hdc import HDC
 from ..memory.hypergraph import CausalHypergraph
-from ..memory.text import detect_scripts, extract_claims, tokenize
+from ..memory.text import content_tokens, detect_scripts, extract_claims, normalize_arabic, tokenize
 from ..neural.fractal_bitnet import BitNetConfig, FractalBitNet
 from ..reasoning.first_principles import FirstPrinciplesEngine
 from ..reasoning.logic import LogicEngine
@@ -461,29 +461,104 @@ class OmegaEngine:
         self.meta["counters"]["skill_runs"] = int(self.meta["counters"].get("skill_runs", 0)) + 1
         return {"skill": name, "args": args, **result}
 
+    def _cross_lingual_query_terms(self, question: str, limit: int = 8) -> list[str]:
+        terms: list[str] = []
+        seen: set[str] = set()
+        def add(t: str) -> None:
+            t = normalize_ws(t)
+            k = t.lower()
+            if not t or k in seen:
+                return
+            seen.add(k)
+            terms.append(t)
+        q = normalize_ws(question)
+        qn = normalize_arabic(q)
+        add(q)
+        if qn.lower() != q.lower():
+            add(qn)
+        # use learner links (lexeme alignments) for content tokens
+        toks = content_tokens(qn)[:6]
+        for tok in toks:
+            add(tok)
+            for (lang, word), targets in (self.language.links or {}).items():
+                if word != tok and normalize_arabic(word) != normalize_arabic(tok):
+                    continue
+                for (tlang, tword), score in list((targets or {}).items())[:3]:
+                    if score >= 0.15:
+                        add(tword)
+            # HDC nearest lexical nodes in other languages
+            try:
+                for node, sim in self.hg.search_hdc(tok, limit=4, kinds=("lexeme", "concept"), min_similarity=0.12):
+                    label = node.get("label", "")
+                    if ":" in label:
+                        _, w = label.split(":", 1)
+                        add(w.replace("_", " "))
+                    elif label and not label.startswith("language:"):
+                        add(label)
+            except Exception:
+                pass
+        return terms[:limit]
+
     def ask(self, question: str, limit: int = 5, include_associations: bool = True) -> dict[str, Any]:
         """Grounded retrieval over claims, documents, skills, causal chains and Hebbian recall."""
-        question = normalize_ws(question)
+        original_question = normalize_ws(question)
+        question = normalize_arabic(original_question)
         if not question:
             raise ValueError("question is empty")
         limit = max(1, min(int(limit), 20))
         self.meta["counters"]["questions"] = int(self.meta["counters"].get("questions", 0)) + 1
 
         skills_before = len(self.skills.list())
-        execution = self._try_skill_call(question)
+        execution = self._try_skill_call(original_question) or self._try_skill_call(question)
 
-        claims = self.hg.search_claims(question, limit=limit)
-        docs = self.hg.search_documents(question, limit=min(3, limit), snippet_chars=360)
-        lex_nodes = [
-            (node, score) for node, score in self.hg.search_nodes(question, limit=limit, kinds=("concept", "skill"))
-            if not node["label"].startswith("language:")
-        ]
-        hdc_nodes = [
-            (node, sim) for node, sim in self.hg.search_hdc(
-                question, limit=limit, kinds=("concept", "skill", "document"), min_similarity=0.08,
-            )
-            if not node["label"].startswith("language:")
-        ]
+        queries = self._cross_lingual_query_terms(question, limit=8)
+        claims = []
+        docs = []
+        lex_nodes = []
+        hdc_nodes = []
+        seen_claim = set()
+        seen_doc = set()
+        seen_node = set()
+        # primary query first (preserve original ranking)
+        primary = [question] + [q for q in queries if q.lower() != question.lower()]
+        for idx, q in enumerate(primary):
+            for c in self.hg.search_claims(q, limit=limit):
+                cid = c.get("edge_id") or (c.get("subject"), c.get("relation"), c.get("object"), c.get("sentence"))
+                if cid in seen_claim:
+                    continue
+                seen_claim.add(cid)
+                claims.append(c)
+            for d in self.hg.search_documents(q, limit=min(3, limit), snippet_chars=360):
+                did = d.get("doc_id") or d.get("url") or d.get("title")
+                if did in seen_doc:
+                    continue
+                seen_doc.add(did)
+                docs.append(d)
+            for node, score in self.hg.search_nodes(q, limit=limit, kinds=("concept", "skill")):
+                if node["label"].startswith("language:"):
+                    continue
+                key = node.get("id") or node.get("label")
+                if key in seen_node:
+                    continue
+                seen_node.add(key)
+                lex_nodes.append((node, score))
+            for node, sim in self.hg.search_hdc(q, limit=limit, kinds=("concept", "skill", "document", "lexeme"), min_similarity=0.08):
+                label = node.get("label", "")
+                if label.startswith("language:"):
+                    continue
+                key = ("hdc", node.get("id") or label)
+                if key in seen_node:
+                    continue
+                seen_node.add(key)
+                hdc_nodes.append((node, sim))
+            # if primary query already yielded good claims, don't let noisy token queries outrank them
+            if idx == 0 and claims:
+                pass
+        # keep primary-query order; only trim
+        claims = claims[:limit]
+        docs = docs[:min(3, limit)]
+        lex_nodes = lex_nodes[:limit]
+        hdc_nodes = hdc_nodes[:limit]
 
         # Bounded causal closure rooted at the top claim object or best lexical concept.
         chain: list[dict[str, Any]] = []

@@ -646,6 +646,14 @@ def cmd_write_article(args: argparse.Namespace) -> int:
         print(result.get("text", ""))
     return 0
 
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    import uvicorn
+    from omega_core.runtime.web_ui import create_app
+    app = create_app(getattr(args, "home", None))
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    return 0
+
 def cmd_learn_lang(args: argparse.Namespace) -> int:
     engine = OmegaEngine(getattr(args, "home", None))
     text = args.text
@@ -869,12 +877,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_article.add_argument("--max-paragraphs", type=int, default=4)
     p_article.add_argument("--no-save", action="store_true")
 
+    # ui
+    p_ui = sub.add_parser("ui", parents=[common], help="Launch local web UI (FastAPI)")
+    p_ui.add_argument("--host", default="127.0.0.1")
+    p_ui.add_argument("--port", type=int, default=8000)
+
     p_learn_lang.set_defaults(func=cmd_learn_lang)
     p_devour_repo.set_defaults(func=cmd_devour_repo)
     p_auto.set_defaults(func=cmd_auto_learn)
     p_build.set_defaults(func=cmd_build_project)
     p_night.set_defaults(func=cmd_night_devour)
     p_article.set_defaults(func=cmd_write_article)
+    p_ui.set_defaults(func=cmd_ui)
 
     p = sub.add_parser("skill", parents=[common], help="list/show/run permanently installed skills")
     skill_sub = p.add_subparsers(dest="skill_action", metavar="<action>", required=True)

@@ -199,14 +199,30 @@ class DiscourseEngine:
                 para = para + " " + para2 + "."
             paragraphs.append(para.strip())
 
-        if style == "egyptian" and lang.startswith("ar"):
-            conclusion = f"{connectors['conclude']} الموضوع ده مرتبط بعوامل كتير ببعض زي ما شوفنا."
-        elif lang.startswith("ar"):
-            conclusion = f"{connectors['conclude']}، {topic} يرتبط بعدة عوامل مترابطة كما يظهر من الأدلة المتعلمة."
+        # conclusion must match requested language
+        is_ar = lang.startswith("ar") or bool(re.search(r"[\u0600-\u06FF]", topic))
+        if style == "egyptian" and is_ar:
+            conclusion = f"{connectors['conclude']} ??????? ?? ????? ?????? ???? ???? ?? ?? ?????."
+        elif is_ar:
+            conclusion = f"{connectors['conclude']}? {topic} ????? ???? ????? ??????? ??? ???? ?? ?????? ????????."
+        elif lang.startswith("zh"):
+            conclusion = f"{connectors['conclude']} {topic} ???????????"
         else:
             conclusion = f"{connectors['conclude']} {topic} is linked to multiple learned factors."
         paragraphs.append(conclusion)
 
+        # clean broken/truncated sentence fragments
+        cleaned = []
+        for para in paragraphs:
+            para = normalize_space(para)
+            if not para:
+                continue
+            para = re.sub(r"[\s,;:\-]+$", "", para).strip()
+            if para and para[-1] not in ".!???":
+                if len(para.split()) >= 3:
+                    para = para + "."
+            cleaned.append(para)
+        paragraphs = cleaned
         text = "\n\n".join([p for p in paragraphs if p])
         return {
             "ok": True,

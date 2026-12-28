@@ -49,8 +49,30 @@ def normalize_space(text: str) -> str:
     return _SPACE_RE.sub(" ", text or "").strip()
 
 
-def normalize_arabic(text: str) -> str:
+_ARABIC_NORM_MAP = str.maketrans({
+    "\u0623": "\u0627",  # ? -> ?
+    "\u0625": "\u0627",  # ? -> ?
+    "\u0622": "\u0627",  # ? -> ?
+    "\u0671": "\u0627",  # ? -> ?
+    "\u0649": "\u064a",  # ? -> ?
+    "\u0629": "\u0647",  # ? -> ?
+    "\u0624": "\u0648",  # ? -> ?
+    "\u0626": "\u064a",  # ? -> ?
+    "\u0640": "",        # tatweel
+})
+
+
+def normalize_arabic_light(text: str) -> str:
+    """Diacritics/tatweel cleanup only (safe for claim extraction)."""
     text = _DIACRITICS_RE.sub("", text or "")
+    text = text.replace("\u0640", "")
+    return normalize_space(text)
+
+
+def normalize_arabic(text: str) -> str:
+    """Arabic normalization for indexing/query matching (bounded)."""
+    text = _DIACRITICS_RE.sub("", text or "")
+    text = text.translate(_ARABIC_NORM_MAP)
     return normalize_space(text)
 
 
@@ -251,7 +273,7 @@ def extract_claims(text: str, max_claims: int = 64) -> list[dict]:
             if _valid_piece(a, 14) and _valid_piece(b, 22):
                 _push(claims, seen, a, "implies", b, 0.78, sentence)
                 continue
-        ar_st = normalize_arabic(st)
+        ar_st = normalize_arabic_light(st)
         m = re.match(r"^إذا\s+(.{3,120}?)\s*(?:،|,)?\s*فإن\s+(.{3,160}?)[.!؟?]?$", ar_st)
         if m:
             a, b = _clean_piece(m.group(1)), _clean_piece(m.group(2))
@@ -264,7 +286,7 @@ def extract_claims(text: str, max_claims: int = 64) -> list[dict]:
                 break
             # Arabic clauses are matched on a diacritic-normalized copy.
             has_arabic = bool(re.search(r"[\u0600-\u06FF]", clause))
-            body = normalize_arabic(clause).rstrip(".!?؟۔ ")
+            body = normalize_arabic_light(clause).rstrip(".!?؟۔ ")
             # Remove a leading discourse marker so anchoring works better.
             body = re.sub(r"^(?:ومن المعروف أن|من المعروف أن|بشكل عام،?|كما أن|إن\s+|أن\s+)", "", body)
             if not body:

@@ -1,4 +1,4 @@
-﻿"""Universal devourer: multilingual web crawl, Wikipedia, and code-repo ingestion.
+"""Universal devourer: multilingual web crawl, Wikipedia, and code-repo ingestion.
 
 Extends :class:`SwarmDevourer` with:
 - Wikipedia API client (summary/extract/search/langlinks) usable with httpx.MockTransport
@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import hashlib
+import html as html_lib
 import json
 import os
 import re
@@ -204,6 +206,74 @@ class WikipediaClient:
 
     async def alanglinks(self, title: str, limit: int = 20) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self.langlinks, title, limit)
+
+    def search_extracts_bulk(self, query: str, *, limit: int = 50, langlinks: int = 10) -> list[dict[str, Any]]:
+        """Fetch many pages in one API request (generator=search + extracts + langlinks)."""
+        limit = max(1, min(int(limit), 50))
+        params = {
+            "action": "query",
+            "generator": "search",
+            "gsrsearch": query,
+            "gsrlimit": limit,
+            "gsrnamespace": 0,
+            "prop": "extracts|langlinks|info",
+            "exintro": 1,
+            "explaintext": 1,
+            "exlimit": "max",
+            "lllimit": max(1, min(int(langlinks), 20)),
+            "inprop": "url",
+            "redirects": 1,
+            "format": "json",
+            "utf8": 1,
+        }
+        url = self._url("/w/api.php")
+        try:
+            with self._client() as c:
+                r = c.get(url, params=params)
+        except Exception as exc:
+            raise RuntimeError(f"wikipedia bulk search failed: {exc}") from exc
+        if r.status_code == 404:
+            return []
+        if r.status_code in {403, 429} or r.status_code >= 500:
+            raise RuntimeError(f"wikipedia bulk HTTP {r.status_code}: {(r.text or '')[:200]}")
+        r.raise_for_status()
+        data = r.json()
+        pages = ((data.get("query") or {}).get("pages") or {})
+        out = []
+        for _, page in pages.items():
+            if not isinstance(page, dict) or page.get("missing") is not None:
+                continue
+            title = page.get("title") or ""
+            if isinstance(title, list):
+                title = title[0] if title else ""
+            title = str(title).strip()
+            extract = page.get("extract") or ""
+            if isinstance(extract, list):
+                extract = "\n".join(str(x) for x in extract if x)
+            extract = str(extract).strip()
+            if not title or not extract:
+                continue
+            llinks = []
+            for ll in (page.get("langlinks") or []):
+                ll_lang = str(ll.get("lang") or "").strip().lower()
+                raw_ll = ll.get("*") or ll.get("title") or ""
+                if isinstance(raw_ll, list):
+                    raw_ll = raw_ll[0] if raw_ll else ""
+                ll_title = str(raw_ll).strip()
+                if ll_lang and ll_title:
+                    llinks.append({"lang": ll_lang, "title": ll_title})
+            out.append({
+                "title": title,
+                "extract": extract,
+                "url": page.get("fullurl") or page.get("canonicalurl") or f"wikipedia://{self.lang}/{title}",
+                "lang": self.lang,
+                "pageid": page.get("pageid"),
+                "langlinks": llinks,
+                "source": "wikipedia_bulk",
+            })
+        # stable order: larger extracts first
+        out.sort(key=lambda d: (-len(d.get("extract") or ""), d.get("title") or ""))
+        return out
 
 
 class CodeExtractor:
@@ -581,6 +651,200 @@ class UniversalDevourer(SwarmDevourer):
                             queue.append((ll_lang, ll_title, topic))
         return report
 
+
+    @staticmethod
+    def _text_fingerprint(text: str) -> str:
+        norm = normalize_space(text).lower()[:4000]
+        return hashlib.sha1(norm.encode("utf-8", errors="ignore")).hexdigest()
+
+    @staticmethod
+    def _clean_text(text: str) -> str:
+        # basic boilerplate/HTML stripping for plain-text ingestion
+        t = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", " ", text or "")
+        t = re.sub(r"(?is)<[^>]+>", " ", t)
+        t = html_lib.unescape(t)
+        t = normalize_space(t)
+        return t
+
+    async def devour_sources_parallel(self, sources: list[dict[str, Any]], *, concurrency: int = 25,
+                                      on_document: Callable[[dict[str, Any]], None] | None = None,
+                                      learn: bool = True) -> dict[str, Any]:
+        """Process many sources concurrently (bounded by semaphore)."""
+        sem = asyncio.Semaphore(max(1, int(concurrency)))
+        seen_fp: set[str] = set()
+        report: dict[str, Any] = {"kind": "parallel_batch", "requested": len(sources), "fetched": 0, "skipped": 0, "errors": [], "documents": []}
+
+        async def handle_one(src: dict[str, Any]) -> dict[str, Any]:
+            async with sem:
+                kind = str(src.get("kind") or "wikipedia_bulk").lower()
+                try:
+                    if kind == "wikipedia_bulk":
+                        res = await asyncio.to_thread(
+                            self.devour_wikipedia_bulk,
+                            src.get("topics") or [],
+                            languages=src.get("languages"),
+                            per_topic=int(src.get("per_topic", 20)),
+                            on_document=None,
+                            learn=False,
+                            base_url=src.get("base_url"),
+                        )
+                    elif kind == "arxiv_bulk":
+                        res = await asyncio.to_thread(
+                            self.devour_arxiv_bulk,
+                            str(src.get("query") or "machine learning"),
+                            max_results=int(src.get("max_results", 50)),
+                            on_document=None,
+                            learn=False,
+                        )
+                    elif kind == "crawl":
+                        res = await asyncio.to_thread(
+                            self.crawl_sync,
+                            src.get("seeds") or [],
+                            None,
+                            src.get("query"),
+                            max_pages=int(src.get("max_pages", 3)),
+                            follow_links=bool(src.get("follow_links", True)),
+                        )
+                        # normalize shape
+                        docs = []
+                        for d in (res.get("documents") or []):
+                            if isinstance(d, dict):
+                                docs.append(d)
+                        res = {"fetched": len(docs), "documents": docs, "errors": res.get("errors") or []}
+                    else:
+                        res = {"fetched": 0, "documents": [], "errors": [f"unknown source kind: {kind}"]}
+                except Exception as exc:
+                    res = {"fetched": 0, "documents": [], "errors": [str(exc)]}
+                return {"src": src, "res": res}
+
+        results = await asyncio.gather(*(handle_one(s) for s in sources), return_exceptions=True)
+        for item in results:
+            if isinstance(item, Exception):
+                report["errors"].append(str(item))
+                continue
+            res = item.get("res") or {}
+            for err in (res.get("errors") or []):
+                report["errors"].append(str(err))
+            for doc in (res.get("documents") or []):
+                if not isinstance(doc, dict):
+                    continue
+                text = self._clean_text(str(doc.get("text") or doc.get("extract") or ""))
+                if not text or len(text) < 40:
+                    report["skipped"] += 1
+                    continue
+                fp = self._text_fingerprint(text)
+                if fp in seen_fp:
+                    report["skipped"] += 1
+                    continue
+                seen_fp.add(fp)
+                clean_doc = dict(doc)
+                clean_doc["text"] = text
+                clean_doc["fingerprint"] = fp
+                report["fetched"] += 1
+                report["documents"].append({"title": clean_doc.get("title"), "lang": clean_doc.get("lang"), "url": clean_doc.get("url"), "chars": len(text)})
+                if on_document and learn:
+                    try:
+                        on_document(clean_doc)
+                    except Exception as exc:
+                        report["errors"].append(f"learn:{clean_doc.get('title','')}: {exc}")
+                # drop raw text reference ASAP
+                clean_doc.pop("text", None)
+        return report
+
+    def devour_wikipedia_bulk(self, topics: Iterable[str] = (), *, languages: Iterable[str] | None = None,
+                              per_topic: int = 50, on_document: Callable[[dict[str, Any]], None] | None = None,
+                              learn: bool = True, base_url: str | None = None) -> dict[str, Any]:
+        """Bulk-ingest Wikipedia via one search+extracts request per topic/language.
+
+        This is much faster than per-title fetches (bounded; no external LLM).
+        """
+        langs = [str(x).strip().lower() for x in (languages or ["en", "ar", "zh", "fr", "de", "es", "ru"]) if str(x).strip()]
+        if not langs:
+            langs = ["en"]
+        topic_list = [str(t).strip() for t in topics if str(t).strip()]
+        report: dict[str, Any] = {
+            "kind": "wikipedia_bulk", "languages": langs, "topics": topic_list,
+            "fetched": 0, "skipped": 0, "errors": [], "documents": [], "langlinks": [],
+        }
+        seen: set[str] = set()
+        for lang in langs:
+            client = WikipediaClient(lang=lang, base_url=base_url, transport=self.transport, user_agent=self.user_agent)
+            for topic in topic_list:
+                try:
+                    pages = client.search_extracts_bulk(topic, limit=per_topic, langlinks=10)
+                except Exception as exc:
+                    report["errors"].append(f"{lang}:{topic}: {exc}")
+                    continue
+                if not pages:
+                    report["skipped"] += 1
+                for page in pages:
+                    title = str(page.get("title") or "").strip()
+                    key = f"{lang}|{title.lower()}"
+                    if not title or key in seen:
+                        continue
+                    seen.add(key)
+                    text = str(page.get("extract") or "").strip()
+                    if not text:
+                        continue
+                    doc = {
+                        "url": page.get("url") or f"wikipedia://{lang}/{title}",
+                        "final_url": page.get("url") or f"wikipedia://{lang}/{title}",
+                        "title": title,
+                        "text": text,
+                        "source": "wikipedia_bulk",
+                        "lang": lang,
+                        "topic": topic,
+                        "status": 200,
+                    }
+                    report["fetched"] += 1
+                    report["documents"].append({"title": title, "lang": lang, "url": doc["url"], "chars": len(text), "topic": topic, "text": text})
+                    if on_document and learn:
+                        try:
+                            on_document(doc)
+                        except Exception as exc:
+                            report["errors"].append(f"learn:{lang}:{title}: {exc}")
+                    for ll in (page.get("langlinks") or [])[:10]:
+                        ll_lang = str(ll.get("lang") or "").strip().lower()
+                        ll_title = str(ll.get("title") or ll.get("*") or "").strip()
+                        if ll_lang and ll_title:
+                            report["langlinks"].append({"lang": ll_lang, "title": ll_title, "source_title": title})
+        return report
+
+    def devour_arxiv_bulk(self, query: str, *, max_results: int = 150,
+                          on_document: Callable[[dict[str, Any]], None] | None = None,
+                          learn: bool = True) -> dict[str, Any]:
+        """Bulk-ingest arXiv abstracts (single API query)."""
+        from .crawler import ArxivSeeder
+        report: dict[str, Any] = {"kind": "arxiv_bulk", "query": query, "fetched": 0, "errors": [], "documents": []}
+        try:
+            seeder = ArxivSeeder(user_agent=self.user_agent, timeout=20.0, max_results=max_results)
+            items = seeder.search(query, max_results=max_results)
+        except Exception as exc:
+            report["errors"].append(str(exc))
+            return report
+        for item in items:
+            title = str(item.get("title") or "").strip()
+            summary = str(item.get("summary") or "").strip()
+            text = (title + "\n\n" + summary).strip()
+            if not text:
+                continue
+            doc = {
+                "title": title,
+                "text": text,
+                "source": "arxiv",
+                "url": item.get("url") or "",
+                "final_url": item.get("url") or "",
+                "lang": "en",
+                "topic": query,
+            }
+            report["fetched"] += 1
+            report["documents"].append({"title": title, "url": doc["url"], "chars": len(text), "text": text, "lang": "en", "source": "arxiv"})
+            if on_document and learn:
+                try:
+                    on_document(doc)
+                except Exception as exc:
+                    report["errors"].append(f"learn:{title}: {exc}")
+        return report
     # ------------------------------------------------------------------ repo ingestion
     def _iter_local_files(self, root: Path, *, max_files: int = 200) -> Iterable[Path]:
         exts = {".py", ".js", ".mjs", ".cjs", ".ts", ".html", ".htm", ".sql", ".txt", ".md", ".json"}
