@@ -118,3 +118,33 @@ requirements.txt, pyproject.toml, README.md
 `python -X utf8 -m pytest -q` يغطي: HDC والنصوص واستخراج الـ claims والرسم البياني، Hebbian وتكميمه وround-trip، تطابق نواة XNOR لعروض غير محاذية، BitNet (forward/grads/تدريب/توليد/حفظ)، Sandbox (سياسة AST، timeout، عزل) والـ Verifier (probes، ثوابت، determinism)، المُركِّب والرياضيات والمنطق، الزاحف (robots، SSRF، redirects، المحتوى الثنائي، arXiv MockTransport)، تكامل المحرك (حفظ/إعادة تحميل، ميزانية، تدريب، اختراع، زحف محلي)، وCLI كاملًا داخل العملية بما في ذلك `demo` مصغّر.
 
 > التنبيه الظاهر في تقرير `verify`: «bounded verification does not constitute an unbounded proof of correctness».
+
+## Phase 2 (Universal Genesis) ? implemented (bounded)
+
+Added on top of Phase 1 without external LLM weights (no GGUF / no pretrained language model weights):
+
+- omega_core/language/universal_learner.py
+  - **Entropy segmentation (no hardcoded grammar):** learns vocabulary pieces from raw text using substring frequency + branching-entropy statistics and Viterbi tokenization (works for spaced and no-space scripts such as Chinese/Japanese at character/subword level).
+  - **Cross-lingual HDC alignment:** builds 4096-bit context vectors per token (context window + relative-position + topic code), aligns mutual-best similar words across languages, stores lexeme nodes and equivalent_to edges in the causal hypergraph, and reinforces links in Hebbian memory.
+  - **Graph-guided composition:** MarkovBitNetComposer orders semantic slots (S/R/O + learned connectors) using learned per-language Markov/class statistics; optional FractalBitNet byte score is used only as a bounded tie-breaker when trained.
+  - Persistence: language.omlg (zstd + JSON), separate from the 5 legacy loaded components.
+
+- omega_core/swarm/universal_devourer.py
+  - WikipediaClient (REST summary + Action API extract/search/langlinks), injectable httpx.MockTransport / custom base URL.
+  - Local/GitHub repo ingestion: extracts Python top-level functions (st + static sandbox check + independence heuristic + zero-arg sandbox run) as installable skills; records JS/HTML/SQL/Python patterns as code_pattern graph nodes.
+  - uto-learn curiosity loop over topics/languages (Wikipedia/langlinks-driven).
+
+- omega_core/reasoning/project_architect.py
+  - Generates a runnable multi-file finance-audit project (FastAPI + SQLite + HTML/CSS/JS + tests) with declarative custom rules (no eval).
+  - Bounded static scan before delivery: st.parse + dangerous-call/secret/dynamic-SQL/JS/HTML checks (erification_kind="static_analysis_bounded").
+
+- Engine/CLI integration
+  - OmegaEngine: learn_language_text/file, compose, language_answer, ingest_stream/ingest_book, devour_repo, uto_learn, uild_project; learn_text can also update the language model.
+  - New CLI commands: learn-lang, devour-repo, uto-learn, uild-project.
+  - status includes language stats; save/load includes language.omlg.
+
+### Phase 2 tests/verification (honest, bounded)
+
+- New tests: 	ests/test_universal_genesis.py covers segmentation (zh/ja), language learning+alignment+composition, repo devour (safe skill install + patterns + unsafe excluded), streaming ingestion with 	racemalloc, Wikipedia mock/auto-learn, project generation + static scan + generated API/audit runtime test, and CLI commands.
+- Full suite: **78 passed** (pytest -q -p no:cacheprovider, Python 3.13.15, Windows, CPU-only). Phase-1 verify remains **9/9 checks**.
+- Limits: segmentation/alignment are statistical heuristics (small corpora can over/under-segment), composition is Markov/class slot ordering (not human-level NLU), static scan is bounded (not a security proof), auto-learn depends on reachable sources/mock transport, and the core remains CPU-only / no frontier-model claims.

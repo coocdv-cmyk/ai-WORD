@@ -27,6 +27,7 @@ omega = "omega:main"
 [tool.setuptools]
 packages = [
     "omega_core",
+    "omega_core.language",
     "omega_core.learning",
     "omega_core.memory",
     "omega_core.neural",

@@ -53,6 +53,9 @@ from ..reasoning.synthesizer import ProgramSynthesizer
 from ..reasoning.verifier import Verifier
 from ..skills.registry import SkillRegistry
 from ..swarm.crawler import ArxivSeeder, SwarmDevourer
+from ..swarm.universal_devourer import UniversalDevourer
+from ..language.universal_learner import UniversalLanguageLearner
+from ..reasoning.project_architect import ProjectArchitect
 from ..utils import (
     dir_size,
     human_bytes,
@@ -127,6 +130,7 @@ class OmegaEngine:
         self.logic_path = self.home / "logic.json"
         self.meta_path = self.home / "engine.json"
         self.skills_dir = self.home / "skills"
+        self.language_path = self.home / "language.omlg"
 
         # Layer 3: memory.
         self.hdc = HDC(dim=int(hdc_dim))
@@ -149,6 +153,11 @@ class OmegaEngine:
         # Layer 1 & 5.
         self.bitnet = FractalBitNet(bitnet_config or default_bitnet_config())
         self.kernel = BitwiseKernel()
+
+        # Language layer (phase 2): learns from raw text, aligns across languages.
+        self.language = UniversalLanguageLearner(hdc=self.hdc, dim=int(hdc_dim))
+        self.language_loaded = False
+        self.architect = ProjectArchitect()
 
         self.meta = _default_meta()
         self.loaded: dict[str, bool] = {
@@ -174,6 +183,15 @@ class OmegaEngine:
         if self.bitnet_path.exists():
             self.bitnet = FractalBitNet.load(self.bitnet_path)
             self.loaded["bitnet"] = True
+        if self.language_path.exists():
+            try:
+                loaded = UniversalLanguageLearner.load(self.language_path, hdc=self.hdc)
+                if loaded is not None:
+                    self.language = loaded
+                    self.language_loaded = True
+            except Exception:
+                self.language = UniversalLanguageLearner(hdc=self.hdc, dim=int(self.hdc.dim))
+                self.language_loaded = False
         if self.logic_path.exists():
             payload = load_json(self.logic_path, None)
             if isinstance(payload, dict):
@@ -248,6 +266,7 @@ class OmegaEngine:
             "logic_bytes": self.logic_path.stat().st_size if self.logic_path.exists() else 0,
             "meta_bytes": self.meta_path.stat().st_size if self.meta_path.exists() else 0,
             "skills_bytes": dir_size(self.skills_dir),
+            "language_bytes": self.language_path.stat().st_size if self.language_path.exists() else 0,
         }
         sizes["total_bytes"] = dir_size(self.home)
         return sizes
@@ -260,6 +279,7 @@ class OmegaEngine:
         sizes["hebbian_bytes"] = int(self.hebbian.save(self.hebbian_path))
         sizes["bitnet_bytes"] = int(self.bitnet.save(self.bitnet_path))
         sizes["logic_bytes"] = int(self._save_logic())
+        sizes["language_bytes"] = int(self.language.save(self.language_path))
         self.meta["updated"] = utc_now()
         self.meta["version"] = VERSION
         self.meta["name"] = APP_NAME
@@ -270,6 +290,8 @@ class OmegaEngine:
             "skills": len(self.skills.list()),
             "logic_facts": len(self.logic.facts),
             "logic_rules": len(self.logic.rules),
+            "language_languages": len(self.language.languages),
+            "language_vocab": sum(len((e.get("segmenter").vocab if e.get("segmenter") else e.get("word_counts", {}))) for e in self.language.languages.values()),
         }
         save_json(self.meta_path, self.meta, indent=2)
         sizes["meta_bytes"] = self.meta_path.stat().st_size
@@ -289,7 +311,8 @@ class OmegaEngine:
     # ------------------------------------------------------------------ layer 3: learning
     def learn_text(self, text: str, title: str = "", source: str = "local", url: str = "",
                    *, learn_hebbian: bool = True, extract_causal_claims: bool = True,
-                   extra: dict[str, Any] | None = None) -> dict[str, Any]:
+                   extra: dict[str, Any] | None = None,
+                   learn_language: bool = True, topic: str | None = None, lang_hint: str | None = None) -> dict[str, Any]:
         """Store a document, extract provenance-carrying claims and update Hebbian memory.
 
         This method mutates in-memory state; call :meth:`save` to persist it.
@@ -319,6 +342,16 @@ class OmegaEngine:
         self.meta["counters"]["learn_calls"] = int(self.meta["counters"].get("learn_calls", 0)) + 1
         doc = self.hg.nodes.get(doc_id, {})
         data = doc.get("data", {})
+        language_model = None
+        if learn_language:
+            try:
+                language_model = self.language.observe_document(
+                    text, lang=lang_hint, title=title, topic=topic, doc_id=doc_id, claims=claims,
+                    allow_align=True, hg=self.hg, hebbian=self.hebbian,
+                )
+                self.meta["counters"]["language_docs"] = int(self.meta["counters"].get("language_docs", 0)) + 1
+            except Exception as exc:
+                language_model = {"ok": False, "error": str(exc)}
         return {
             "doc_id": doc_id,
             "title": data.get("title", title),
@@ -330,6 +363,8 @@ class OmegaEngine:
             "claim_edges": len(set(claim_edges)),
             "hebbian_updates": int(updates),
             "truncated_in_graph": bool(data.get("truncated", False)),
+            "lang": (language_model or {}).get("lang") if isinstance(language_model, dict) else None,
+            "language_model": language_model,
         }
 
     def learn_file(self, path: str | Path, title: str | None = None, source: str = "file") -> dict[str, Any]:
@@ -732,6 +767,175 @@ class OmegaEngine:
         return {"reset": True}
 
     # ------------------------------------------------------------------ metrics & verification
+
+    # ------------------------------------------------------------------ language / phase 2
+    def learn_language_text(self, text: str, *, lang: str | None = None, topic: str | None = None,
+                            title: str = "", doc_id: str = "", claims: list[dict[str, Any]] | None = None,
+                            save: bool = False) -> dict[str, Any]:
+        result = self.language.observe_document(text, lang=lang, title=title, topic=topic, doc_id=doc_id,
+                                                claims=claims or [], allow_align=True, hg=self.hg, hebbian=self.hebbian)
+        self.meta["counters"]["language_docs"] = int(self.meta["counters"].get("language_docs", 0)) + 1
+        if save:
+            result["saved"] = self.save()
+        return result
+
+    def learn_language_file(self, path: str | Path, *, lang: str | None = None, topic: str | None = None,
+                            title: str | None = None, save: bool = False) -> dict[str, Any]:
+        p = Path(path)
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if len(text) > 1_000_000:
+            return self.ingest_stream(text, lang=lang, topic=topic, title=title or p.name, source="file", save=save)
+        return self.learn_language_text(text, lang=lang, topic=topic, title=title or p.name, doc_id=str(p), save=save)
+
+    def compose(self, subject: str, relation: str, obj: str, *, lang: str = "en", src_lang: str | None = None,
+                relation_surface: str | None = None) -> dict[str, Any] | None:
+        self.meta["counters"]["compose_calls"] = int(self.meta["counters"].get("compose_calls", 0)) + 1
+        return self.language.compose(subject, relation, obj, lang=lang, src_lang=src_lang,
+                                     relation_surface=relation_surface, bitnet=self.bitnet)
+
+    def language_answer(self, question: str, *, lang: str | None = None, limit: int = 3) -> dict[str, Any]:
+        self.meta["counters"]["language_questions"] = int(self.meta["counters"].get("language_questions", 0)) + 1
+        return self.language.answer(question, self.hg, lang=lang, bitnet=self.bitnet, limit=limit)
+
+    def ingest_stream(self, source: str | Path, *, lang: str | None = None, topic: str | None = None,
+                      title: str = "", source_name: str = "stream", chunk_chars: int = 8000,
+                      save: bool = False) -> dict[str, Any]:
+        """Stream-ingest a large text/file without keeping the full text in memory."""
+        t0 = time.perf_counter()
+        total_chars = 0
+        total_chunks = 0
+        total_claims = 0
+        total_sentences = 0
+        languages: dict[str, int] = {}
+        p = Path(source) if isinstance(source, Path) or (isinstance(source, str) and len(source) < 500 and Path(source).exists()) else None
+        is_file = p is not None and p.exists() and p.is_file()
+
+        def handle_chunk(chunk: str) -> None:
+            nonlocal total_chars, total_chunks, total_claims, total_sentences
+            if not chunk.strip():
+                return
+            claims = extract_claims(chunk)
+            total_claims += len(claims)
+            # store claims as graph claims without storing the whole chunk as a big document
+            for claim in claims:
+                try:
+                    self.hg.add_claim(claim["subject"], claim["relation"], claim["object"], confidence=float(claim.get("confidence", 0.75)),
+                                      evidence={"source": source_name, "title": title[:120], "sentence": claim.get("sentence", "")})
+                except Exception:
+                    pass
+            res = self.language.observe_document(chunk, lang=lang, title=title, topic=topic, claims=claims,
+                                                 allow_align=True, hg=self.hg, hebbian=self.hebbian)
+            total_chars += len(chunk)
+            total_chunks += 1
+            if isinstance(res, dict):
+                total_sentences += int(res.get("sentences") or 0)
+                l = res.get("lang")
+                if l:
+                    languages[l] = languages.get(l, 0) + 1
+
+        if is_file:
+            suffix = p.suffix.lower()
+            if suffix == ".json":
+                # streaming-ish JSON: read and extract string values
+                raw = p.read_text(encoding="utf-8", errors="replace")
+                texts: list[str] = []
+                try:
+                    obj = json.loads(raw)
+                    stack = [obj]
+                    while stack:
+                        cur = stack.pop()
+                        if isinstance(cur, str):
+                            if len(cur.strip()) >= 20:
+                                texts.append(cur)
+                        elif isinstance(cur, list):
+                            stack.extend(cur[:5000])
+                        elif isinstance(cur, dict):
+                            stack.extend(list(cur.values())[:5000])
+                except Exception:
+                    texts = [raw]
+                buf = ""
+                for t in texts:
+                    buf += t + "\n"
+                    if len(buf) >= chunk_chars:
+                        handle_chunk(buf)
+                        buf = ""
+                if buf.strip():
+                    handle_chunk(buf)
+            else:
+                buf = ""
+                with p.open("r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        buf += line
+                        if len(buf) >= chunk_chars:
+                            handle_chunk(buf)
+                            buf = ""
+                if buf.strip():
+                    handle_chunk(buf)
+            title = title or p.name
+        else:
+            text = str(source)
+            for i in range(0, len(text), chunk_chars):
+                handle_chunk(text[i:i + chunk_chars])
+        # store one small document node (excerpt only) for provenance
+        excerpt = (str(source)[:400] if not is_file else f"stream:{p.name}")[:400]
+        try:
+            self.hg.add_document(title=title or "stream", text=excerpt, source=source_name, extra={"stream": True, "chars": total_chars})
+        except Exception:
+            pass
+        self.meta["counters"]["stream_ingests"] = int(self.meta["counters"].get("stream_ingests", 0)) + 1
+        report = {
+            "ok": True,
+            "title": title or (p.name if is_file else "stream"),
+            "source": source_name,
+            "chars": total_chars,
+            "chunks": total_chunks,
+            "claims": total_claims,
+            "sentences": total_sentences,
+            "languages": languages,
+            "elapsed_s": round(time.perf_counter() - t0, 4),
+        }
+        if save:
+            report["saved"] = self.save()
+        return report
+
+    def ingest_book(self, path: str | Path, *, lang: str | None = None, topic: str | None = None,
+                    save: bool = False) -> dict[str, Any]:
+        return self.ingest_stream(Path(path), lang=lang, topic=topic, title=Path(path).name, source_name="book", save=save)
+
+    def devour_repo(self, source: str | Path, *, max_files: int = 200, max_file_bytes: int = 200_000,
+                    save: bool = False) -> dict[str, Any]:
+        dev = UniversalDevourer(user_agent=self.user_agent)
+        report = dev.ingest_repo(source, max_files=max_files, max_file_bytes=max_file_bytes,
+                                 skills=self.skills, hg=self.hg, hebbian=self.hebbian, language=self.language)
+        self.meta["counters"]["repo_devours"] = int(self.meta["counters"].get("repo_devours", 0)) + 1
+        if save:
+            report["saved"] = self.save()
+        return report
+
+    def auto_learn(self, *, topics: list[str] | None = None, languages: list[str] | None = None,
+                   max_runs: int = 1, pages_per_run: int = 2, include_langlinks: bool = True,
+                   wiki_base_url: str | None = None, transport: Any = None, save: bool = True) -> dict[str, Any]:
+        dev = UniversalDevourer(user_agent=self.user_agent, transport=transport)
+        def on_doc(doc: dict[str, Any]) -> None:
+            self.learn_text(doc.get("text", ""), title=doc.get("title", ""), source=doc.get("source", "wikipedia"),
+                            url=doc.get("final_url") or doc.get("url", ""), topic=doc.get("topic"),
+                            lang_hint=doc.get("lang"))
+        report = dev.auto_learn(topics=topics, languages=languages, max_runs=max_runs, pages_per_run=pages_per_run,
+                                include_langlinks=include_langlinks, wiki_base_url=wiki_base_url, on_document=on_doc)
+        self.meta["counters"]["auto_learn_runs"] = int(self.meta["counters"].get("auto_learn_runs", 0)) + int(report.get("runs_count", 0) or 0)
+        if save:
+            report["saved"] = self.save()
+        return report
+
+    def build_project(self, project_type: str = "finance_audit", out_dir: str | Path | None = None, *,
+                      name: str | None = None, spec: dict[str, Any] | None = None, save: bool = False) -> dict[str, Any]:
+        target = Path(out_dir) if out_dir else (self.home / "projects" / (project_type or "project"))
+        report = self.architect.build(project_type=project_type, out_dir=target, name=name, spec=spec)
+        self.meta["counters"]["build_project_calls"] = int(self.meta["counters"].get("build_project_calls", 0)) + 1
+        if save:
+            report["saved"] = self.save()
+        return report
+
     def bench(self, rows: int = 4096, cols: int = 4096, iterations: int = 50) -> dict[str, Any]:
         kernel_report = self.kernel.benchmark(rows=int(rows), cols=int(cols), iterations=int(iterations))
         return {
@@ -755,6 +959,7 @@ class OmegaEngine:
             "name": APP_NAME,
             "version": VERSION,
             "home": str(self.home),
+            "language": self.language.stats(),
             "loaded_from_disk": dict(self.loaded),
             "budget": {
                 "used_bytes": used,

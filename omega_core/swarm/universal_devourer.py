@@ -322,13 +322,13 @@ class CodeExtractor:
                 if imported_names & func_names:
                     needed.append(imp)
             code = "\n".join(needed + [func_src]).strip() + "\n"
-            report = static_check(code)
+            issues = static_check(code)
             rec: dict[str, Any] = {
                 "name": name, "kind": "python_function", "file": filename,
-                "static_ok": bool(report.get("ok")),
+                "static_ok": len(issues) == 0,
             }
-            if not report.get("ok"):
-                rec["static_issues"] = report.get("issues", [])
+            if issues:
+                rec["static_issues"] = issues
                 out["patterns"].append({**rec, "language": "python", "code": code[:8000]})
                 continue
             # independence
@@ -650,10 +650,10 @@ class UniversalDevourer(SwarmDevourer):
                     if not code:
                         continue
                     try:
-                        static = static_check(code)
-                        if not static.get("ok"):
+                        issues = static_check(code)
+                        if issues:
                             continue
-                        rec = skills.install(sk["name"], code, description=f"Devoured from {name}", replace=True)
+                        rec = skills.install(sk["name"], code, metadata={"description": f"Devoured from {name}", "source_file": name, "kind": "devoured"})
                         report["skills_installed"] += 1
                         if hg is not None:
                             nid = hg.add_node("code_pattern", sk["name"], data={"language": "python", "file": name, "kind": "installed_skill", "skill": rec.get("name")}, node_id="cp_" + sha256_hex(code)[:16], merge=True)

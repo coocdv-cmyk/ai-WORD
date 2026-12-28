@@ -295,7 +295,10 @@ class EntropySegmenter:
             rc = self.right.get(s)
             if lc is None or rc is None:
                 continue
-            if _shannon_entropy(lc) < self.min_branch or _shannon_entropy(rc) < self.min_branch:
+            left_ok = _shannon_entropy(lc) >= self.min_branch
+            right_ok = _shannon_entropy(rc) >= self.min_branch
+            # Accept when both boundaries are variable, or when repetition is strong and at least one boundary varies.
+            if not ((left_ok and right_ok) or (f >= 4 and (left_ok or right_ok))):
                 continue
             prev = new_vocab.get(s, 0)
             if f > prev:

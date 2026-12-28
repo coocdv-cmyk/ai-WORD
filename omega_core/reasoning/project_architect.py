@@ -57,7 +57,6 @@ def _scan_python(path: Path, text: str) -> list[dict[str, Any]]:
         return [{"file": path.as_posix(), "line": int(exc.lineno or 1), "severity": _HIGH, "code": "py_syntax", "message": f"SyntaxError: {exc.msg}"}]
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
-            name = None
             if isinstance(node.func, ast.Name):
                 name = node.func.id
                 if name in _PY_BAD_CALLS:
@@ -65,21 +64,19 @@ def _scan_python(path: Path, text: str) -> list[dict[str, Any]]:
             elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
                 key = (node.func.value.id, node.func.attr)
                 if key in _PY_BAD_ATTRS:
-                    # allow subprocess.run(..., shell=False) without args as medium only
                     sev = _PY_BAD_ATTRS[key]
                     if key[0] == "subprocess" and key[1] == "run":
                         for kw in node.keywords:
                             if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
                                 sev = _HIGH
                     findings.append({"file": path.as_posix(), "line": node.lineno, "severity": sev, "code": "py_dangerous_call", "message": f"dangerous call: {key[0]}.{key[1]}"})
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "load" and isinstance(node.func.value, ast.Name) and node.func.value.id == "yaml":
-                # yaml.load without SafeLoader
-                safe = any(kw.arg == "Loader" and isinstance(kw.value, ast.Attribute) and kw.value.attr in {"SafeLoader","CSafeLoader"} for kw in node.keywords)
-                if not safe:
-                    findings.append({"file": path.as_posix(), "line": node.lineno, "severity": _HIGH, "code": "py_yaml_unsafe_load", "message": "yaml.load without SafeLoader"})
+                if node.func.attr == "load" and node.func.value.id == "yaml":
+                    safe = any(kw.arg == "Loader" and isinstance(kw.value, ast.Attribute) and kw.value.attr in {"SafeLoader", "CSafeLoader"} for kw in node.keywords)
+                    if not safe:
+                        findings.append({"file": path.as_posix(), "line": node.lineno, "severity": _HIGH, "code": "py_yaml_unsafe_load", "message": "yaml.load without SafeLoader"})
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             if _SECRET_RE.search(node.value):
-                findings.append({"file": path.as_posix(), "line": getattr(node, 'lineno', 1), "severity": _HIGH, "code": "secret_literal", "message": "possible hardcoded secret"})
+                findings.append({"file": path.as_posix(), "line": getattr(node, "lineno", 1), "severity": _HIGH, "code": "secret_literal", "message": "possible hardcoded secret"})
     for i, line in enumerate(text.splitlines(), 1):
         if _SQL_DYNAMIC_RE.search(line):
             findings.append({"file": path.as_posix(), "line": i, "severity": _HIGH, "code": "sql_dynamic", "message": "possible dynamic SQL execution"})
@@ -100,7 +97,7 @@ def _scan_html(path: Path, text: str) -> list[dict[str, Any]]:
     findings = []
     for i, line in enumerate(text.splitlines(), 1):
         if _HTML_INLINE_RE.search(line):
-            findings.append({"file": path.asposix() if False else path.as_posix(), "line": i, "severity": _MED, "code": "html_inline_handler", "message": "inline event handler"})
+            findings.append({"file": path.as_posix(), "line": i, "severity": _MED, "code": "html_inline_handler", "message": "inline event handler"})
     return findings
 
 
@@ -143,3 +140,516 @@ def scan_project(root: str | Path) -> dict[str, Any]:
             "low": sum(1 for f in findings if f.get("severity") == _LOW),
         },
     }
+
+
+def _render_custom_rules(spec: dict[str, Any]) -> str:
+    rules = spec.get("rules") if isinstance(spec, dict) else None
+    if not isinstance(rules, list) or not rules:
+        rules = [
+            {"name": "flag_large_usd", "field": "amount", "op": "gt", "value": 10000, "severity": "high", "message": "Amount exceeds threshold"},
+            {"name": "flag_missing_category", "field": "category", "op": "eq", "value": "", "severity": "medium", "message": "Missing category"},
+        ]
+    safe = []
+    for r in rules:
+        if not isinstance(r, dict):
+            continue
+        name = re.sub(r"[^a-zA-Z0-9_]+", "_", str(r.get("name") or "rule")).strip("_") or "rule"
+        field = str(r.get("field") or "amount")
+        op = str(r.get("op") or "gt")
+        if op not in {"gt", "ge", "lt", "le", "eq", "ne", "contains"}:
+            op = "eq"
+        value = r.get("value", 0)
+        if not isinstance(value, (int, float, str, bool)) and value is not None:
+            value = str(value)
+        severity = str(r.get("severity") or "medium")
+        if severity not in {"high", "medium", "low"}:
+            severity = "medium"
+        message = str(r.get("message") or "Custom rule matched")
+        safe.append({"name": name, "field": field, "op": op, "value": value, "severity": severity, "message": message})
+    return "CUSTOM_RULES = " + json.dumps(safe, ensure_ascii=False, indent=2) + "\n"
+
+
+def _finance_audit_templates(name: str, spec: dict[str, Any]) -> dict[str, str]:
+    custom_rules = _render_custom_rules(spec)
+    readme = (
+        f"# {name}\n\n"
+        "Generated finance audit project (OMEGA-SINGULARITY CORE phase 2, bounded static verification).\n\n"
+        "## What it does\n"
+        "- Stores transactions in SQLite (`transactions` / `audit_findings`).\n"
+        "- Runs deterministic audit rules (built-ins + declarative custom rules from spec).\n"
+        "- Exposes a small FastAPI API and a static HTML/JS dashboard.\n\n"
+        "## Run\n```bash\npython -m pip install -r requirements.txt\npython -m uvicorn backend.main:app --reload\n```\n"
+        "Open http://127.0.0.1:8000/\n\n## Tests\n```bash\npytest -q\n```\n\n"
+        "## Limits\n- Static scan is bounded (AST/pattern checks), not a full security proof.\n- Rules are declarative data; no eval/exec.\n"
+    )
+    db_py = r'''from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any, Iterable
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tx_id TEXT UNIQUE,
+    amount REAL NOT NULL,
+    currency TEXT NOT NULL,
+    category TEXT,
+    description TEXT,
+    source TEXT,
+    created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS audit_findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tx_id TEXT,
+    rule_name TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    message TEXT NOT NULL,
+    details TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+
+def connect(db_path: str | Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    conn.commit()
+
+
+def create_app_db(db_path: str | Path) -> sqlite3.Connection:
+    conn = connect(db_path)
+    init_db(conn)
+    return conn
+
+
+def insert_transactions(conn: sqlite3.Connection, rows: Iterable[dict[str, Any]]) -> int:
+    n = 0
+    for row in rows:
+        conn.execute(
+            "INSERT OR REPLACE INTO transactions (tx_id, amount, currency, category, description, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (str(row.get("tx_id") or row.get("id") or f"tx-{n+1}"), float(row.get("amount", 0.0)), str(row.get("currency") or "USD"), str(row.get("category") or ""), str(row.get("description") or ""), str(row.get("source") or ""), str(row.get("created_at") or "")),
+        )
+        n += 1
+    conn.commit()
+    return n
+
+
+def list_transactions(conn: sqlite3.Connection, limit: int = 500) -> list[dict[str, Any]]:
+    cur = conn.execute("SELECT tx_id, amount, currency, category, description, source, created_at FROM transactions ORDER BY id DESC LIMIT ?", (int(limit),))
+    return [dict(r) for r in cur.fetchall()]
+
+
+def clear_findings(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM audit_findings")
+    conn.commit()
+
+
+def insert_finding(conn: sqlite3.Connection, finding: dict[str, Any]) -> None:
+    conn.execute(
+        "INSERT INTO audit_findings (tx_id, rule_name, severity, message, details) VALUES (?, ?, ?, ?, ?)",
+        (str(finding.get("tx_id") or ""), str(finding.get("rule_name") or ""), str(finding.get("severity") or "medium"), str(finding.get("message") or ""), json.dumps(finding.get("details") or {}, ensure_ascii=False)),
+    )
+    conn.commit()
+
+
+def list_findings(conn: sqlite3.Connection, limit: int = 500) -> list[dict[str, Any]]:
+    cur = conn.execute("SELECT tx_id, rule_name, severity, message, details, created_at FROM audit_findings ORDER BY id DESC LIMIT ?", (int(limit),))
+    rows = []
+    for r in cur.fetchall():
+        d = dict(r)
+        try:
+            d["details"] = json.loads(d.get("details") or "{}")
+        except Exception:
+            d["details"] = {}
+        rows.append(d)
+    return rows
+
+
+def summary(conn: sqlite3.Connection) -> dict[str, Any]:
+    tx_count = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+    total = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM transactions").fetchone()[0]
+    finding_count = conn.execute("SELECT COUNT(*) FROM audit_findings").fetchone()[0]
+    by_sev = {}
+    for row in conn.execute("SELECT severity, COUNT(*) AS c FROM audit_findings GROUP BY severity").fetchall():
+        by_sev[str(row[0])] = int(row[1])
+    return {"transactions": int(tx_count), "total_amount": float(total), "findings": int(finding_count), "findings_by_severity": by_sev}
+'''
+    audit_py = r'''from __future__ import annotations
+
+import math
+from collections import Counter
+from typing import Any, Iterable
+
+from .custom_rules import CUSTOM_RULES
+
+
+def _num(value: Any) -> float | None:
+    try:
+        n = float(value)
+    except Exception:
+        return None
+    if not math.isfinite(n):
+        return None
+    return n
+
+
+def _op(left: Any, op: str, right: Any) -> bool:
+    if op == "contains":
+        return str(right).lower() in str(left).lower()
+    ln = _num(left)
+    rn = _num(right)
+    if op in {"gt", "ge", "lt", "le"} and ln is not None and rn is not None:
+        return {"gt": ln > rn, "ge": ln >= rn, "lt": ln < rn, "le": ln <= rn}[op]
+    if op == "eq":
+        return str(left) == str(right)
+    if op == "ne":
+        return str(left) != str(right)
+    return False
+
+
+def evaluate_custom_rules(tx: dict[str, Any], rules: Iterable[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for rule in (rules if rules is not None else CUSTOM_RULES):
+        if not isinstance(rule, dict):
+            continue
+        field = str(rule.get("field") or "amount")
+        op = str(rule.get("op") or "eq")
+        value = rule.get("value")
+        if _op(tx.get(field), op, value):
+            findings.append({"tx_id": str(tx.get("tx_id") or tx.get("id") or ""), "rule_name": str(rule.get("name") or "custom_rule"), "severity": str(rule.get("severity") or "medium"), "message": str(rule.get("message") or "Custom rule matched"), "details": {"field": field, "op": op, "value": value, "actual": tx.get(field)}})
+    return findings
+
+
+def compute_summary(transactions: list[dict[str, Any]], findings: list[dict[str, Any]]) -> dict[str, Any]:
+    amounts = [n for n in (_num(t.get("amount")) for t in transactions) if n is not None]
+    total = float(sum(amounts))
+    by_sev = Counter(str(f.get("severity") or "medium") for f in findings)
+    by_rule = Counter(str(f.get("rule_name") or "") for f in findings)
+    return {"transaction_count": len(transactions), "total_amount": total, "average_amount": (total / len(amounts)) if amounts else 0.0, "max_amount": max(amounts) if amounts else 0.0, "min_amount": min(amounts) if amounts else 0.0, "finding_count": len(findings), "findings_by_severity": dict(by_sev), "findings_by_rule": dict(by_rule)}
+
+
+def audit_transactions(transactions: list[dict[str, Any]], thresholds: dict[str, Any] | None = None, custom_rules: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    thresholds = dict(thresholds or {})
+    large_amount = float(thresholds.get("large_amount", 10000.0))
+    split_window = float(thresholds.get("split_window", large_amount))
+    outlier_factor = float(thresholds.get("outlier_factor", 4.0))
+    findings: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    amounts = [abs(n) for n in (_num(t.get("amount")) for t in transactions) if n is not None]
+    mean = (sum(amounts) / len(amounts)) if amounts else 0.0
+    by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for tx in transactions:
+        tx_id = str(tx.get("tx_id") or tx.get("id") or "")
+        amount = _num(tx.get("amount"))
+        currency = str(tx.get("currency") or "USD")
+        category = str(tx.get("category") or "")
+        desc = str(tx.get("description") or "")
+        if amount is None:
+            findings.append({"tx_id": tx_id, "rule_name": "invalid_amount", "severity": "high", "message": "Amount is not a finite number", "details": {"amount": tx.get("amount")}})
+            continue
+        if amount < 0:
+            findings.append({"tx_id": tx_id, "rule_name": "negative_amount", "severity": "high", "message": "Negative amount", "details": {"amount": amount}})
+        if abs(amount) >= large_amount:
+            findings.append({"tx_id": tx_id, "rule_name": "large_amount", "severity": "high", "message": "Amount exceeds large-amount threshold", "details": {"amount": amount, "threshold": large_amount}})
+        if not category.strip():
+            findings.append({"tx_id": tx_id, "rule_name": "missing_category", "severity": "medium", "message": "Transaction is missing category", "details": {}})
+        if mean > 0 and abs(amount) >= mean * outlier_factor and abs(amount) < large_amount:
+            findings.append({"tx_id": tx_id, "rule_name": "outlier_amount", "severity": "medium", "message": "Amount is an outlier vs batch mean", "details": {"amount": amount, "mean": mean, "factor": outlier_factor}})
+        dup_key = (tx_id, f"{amount:.2f}", currency)
+        if tx_id and dup_key in seen:
+            findings.append({"tx_id": tx_id, "rule_name": "duplicate_payment", "severity": "high", "message": "Duplicate transaction id/amount/currency", "details": {"currency": currency, "amount": amount}})
+        else:
+            seen.add(dup_key)
+        by_key.setdefault((desc.strip().lower(), currency), []).append({"tx_id": tx_id, "amount": amount})
+        findings.extend(evaluate_custom_rules(tx, rules=custom_rules))
+    for (desc, currency), items in by_key.items():
+        if not desc or len(items) < 2:
+            continue
+        small = [x for x in items if abs(x["amount"]) < split_window]
+        total = sum(x["amount"] for x in small)
+        if len(small) >= 2 and total >= split_window:
+            for x in small:
+                findings.append({"tx_id": str(x["tx_id"]), "rule_name": "split_transaction", "severity": "medium", "message": "Possible split transactions sharing description", "details": {"description": desc, "currency": currency, "group_total": total, "count": len(small)}})
+    return {"ok": True, "findings": findings, "summary": compute_summary(transactions, findings), "thresholds": {"large_amount": large_amount, "split_window": split_window, "outlier_factor": outlier_factor}}
+'''
+    main_py = r'''from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .audit import audit_transactions
+from .custom_rules import CUSTOM_RULES
+from .db import clear_findings, create_app_db, insert_finding, insert_transactions, list_findings, list_transactions, summary
+
+
+class TransactionIn(BaseModel):
+    tx_id: str = Field(min_length=1, max_length=128)
+    amount: float
+    currency: str = Field(default="USD", min_length=1, max_length=16)
+    category: str = ""
+    description: str = ""
+    source: str = ""
+    created_at: str = ""
+
+    def clean(self) -> dict[str, Any]:
+        if not math.isfinite(self.amount):
+            raise ValueError("amount must be finite")
+        return self.model_dump()
+
+
+class AuditRequest(BaseModel):
+    transactions: list[TransactionIn] = Field(default_factory=list)
+    thresholds: dict[str, Any] = Field(default_factory=dict)
+    persist: bool = True
+
+
+def create_app(db_path: str | Path | None = None) -> FastAPI:
+    root = Path(__file__).resolve().parents[1]
+    db_path = Path(db_path) if db_path else root / "audit.db"
+    conn = create_app_db(db_path)
+    app = FastAPI(title="Finance Audit")
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {"ok": True, "service": "finance-audit", "db": str(db_path)}
+
+    @app.get("/api/rules")
+    def rules() -> dict[str, Any]:
+        return {"builtin": ["large_amount", "duplicate_payment", "split_transaction", "negative_amount", "missing_category", "outlier_amount", "invalid_amount"], "custom_rules": CUSTOM_RULES}
+
+    @app.post("/api/transactions")
+    def add_transactions(items: list[TransactionIn]) -> dict[str, Any]:
+        rows = []
+        for item in items:
+            try:
+                rows.append(item.clean())
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        count = insert_transactions(conn, rows)
+        return {"ok": True, "inserted": count}
+
+    @app.get("/api/transactions")
+    def get_transactions(limit: int = 200) -> dict[str, Any]:
+        return {"items": list_transactions(conn, limit=limit)}
+
+    @app.post("/api/audit")
+    def run_audit(req: AuditRequest) -> dict[str, Any]:
+        rows = []
+        for item in req.transactions:
+            try:
+                rows.append(item.clean())
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if req.persist and rows:
+            insert_transactions(conn, rows)
+        if not rows:
+            rows = list_transactions(conn, limit=1000)
+        result = audit_transactions(rows, thresholds=req.thresholds, custom_rules=CUSTOM_RULES)
+        if req.persist:
+            clear_findings(conn)
+            for finding in result["findings"]:
+                insert_finding(conn, finding)
+        return result
+
+    @app.get("/api/findings")
+    def get_findings(limit: int = 200) -> dict[str, Any]:
+        return {"items": list_findings(conn, limit=limit)}
+
+    @app.get("/api/summary")
+    def get_summary() -> dict[str, Any]:
+        return summary(conn)
+
+    frontend = root / "frontend"
+    if frontend.exists():
+        app.mount("/static", StaticFiles(directory=str(frontend)), name="static")
+
+        @app.get("/")
+        def index() -> FileResponse:
+            return FileResponse(str(frontend / "index.html"))
+
+    return app
+
+
+app = create_app()
+'''
+    index_html = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{name}</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <main class="wrap">
+    <h1>{name}</h1>
+    <p class="muted">Bounded finance audit demo generated locally. No eval, no dynamic SQL.</p>
+    <section class="card">
+      <h2>Transactions (JSON array)</h2>
+      <textarea id="txInput" rows="10">[
+  {{"tx_id":"t1","amount":1200,"currency":"USD","category":"ops","description":"office supplies"}},
+  {{"tx_id":"t2","amount":15000,"currency":"USD","category":"transfer","description":"large transfer"}},
+  {{"tx_id":"t2","amount":15000,"currency":"USD","category":"transfer","description":"large transfer"}}
+]</textarea>
+      <div class="row">
+        <button id="runBtn">Run audit</button>
+        <button id="loadBtn" class="secondary">Load summary</button>
+      </div>
+    </section>
+    <section class="card">
+      <h2>Result</h2>
+      <pre id="result">Ready.</pre>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>
+"""
+    app_js = r'''async function postJSON(url, body) {
+  const res = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
+  return data;
+}
+async function getJSON(url) {
+  const res = await fetch(url);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
+  return data;
+}
+function show(obj) {
+  document.getElementById('result').textContent = JSON.stringify(obj, null, 2);
+}
+document.getElementById('runBtn').addEventListener('click', async () => {
+  try {
+    const txs = JSON.parse(document.getElementById('txInput').value || '[]');
+    const data = await postJSON('/api/audit', {transactions: txs, thresholds: {large_amount: 10000}, persist: true});
+    show(data);
+  } catch (err) {
+    show({error: String(err && err.message ? err.message : err)});
+  }
+});
+document.getElementById('loadBtn').addEventListener('click', async () => {
+  try {
+    const [summary, findings] = await Promise.all([getJSON('/api/summary'), getJSON('/api/findings?limit=50')]);
+    show({summary, findings});
+  } catch (err) {
+    show({error: String(err && err.message ? err.message : err)});
+  }
+});
+'''
+    test_py = r'''from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from backend.audit import audit_transactions
+from backend.main import create_app
+
+
+def test_audit_rules_detect_core_issues():
+    txs = [
+        {"tx_id": "t1", "amount": 1200, "currency": "USD", "category": "ops", "description": "normal"},
+        {"tx_id": "t2", "amount": 15000, "currency": "USD", "category": "transfer", "description": "large"},
+        {"tx_id": "t2", "amount": 15000, "currency": "USD", "category": "transfer", "description": "large"},
+        {"tx_id": "t3", "amount": -5, "currency": "USD", "category": "oops", "description": "refund"},
+        {"tx_id": "t4", "amount": 100, "currency": "USD", "category": "", "description": "misc"},
+    ]
+    report = audit_transactions(txs, thresholds={"large_amount": 10000})
+    rules = {f["rule_name"] for f in report["findings"]}
+    assert "large_amount" in rules
+    assert "duplicate_payment" in rules
+    assert "negative_amount" in rules
+    assert "missing_category" in rules
+    assert report["summary"]["transaction_count"] == 5
+
+
+def test_api_audit_and_summary(tmp_path):
+    app = create_app(db_path=tmp_path / "audit.db")
+    client = TestClient(app)
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["ok"] is True
+
+    payload = {
+        "transactions": [
+            {"tx_id": "a1", "amount": 500, "currency": "USD", "category": "sales", "description": "ok"},
+            {"tx_id": "a2", "amount": 20000, "currency": "USD", "category": "sales", "description": "big"}
+        ],
+        "thresholds": {"large_amount": 10000},
+        "persist": True,
+    }
+    res = client.post("/api/audit", json=payload)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["summary"]["finding_count"] >= 1
+    summary = client.get("/api/summary")
+    assert summary.status_code == 200
+    assert summary.json()["transactions"] == 2
+'''
+    return {
+        "README.md": readme,
+        "requirements.txt": "fastapi>=0.110\nuvicorn>=0.27\npydantic>=2.0\npytest>=8.0\nhttpx>=0.27\n",
+        "backend/__init__.py": "",
+        "backend/custom_rules.py": custom_rules,
+        "backend/db.py": db_py,
+        "backend/audit.py": audit_py,
+        "backend/main.py": main_py,
+        "frontend/index.html": index_html,
+        "frontend/styles.css": "body{font-family:system-ui,Segoe UI,Arial,sans-serif;background:#f6f7fb;color:#1a1a1a;margin:0}.wrap{max-width:980px;margin:24px auto;padding:0 16px}.card{background:#fff;border:1px solid #ddd;border-radius:10px;padding:16px;margin:16px 0}textarea{width:100%;font-family:ui-monospace,Consolas,monospace;font-size:14px;padding:10px;border:1px solid #bbb;border-radius:8px}button{padding:10px 16px;border:0;border-radius:8px;background:#1f6feb;color:#fff;cursor:pointer}button.secondary{background:#555;margin-left:8px}.row{margin-top:10px}pre{white-space:pre-wrap;word-break:break-word;background:#fafafa;padding:12px;border-radius:8px;border:1px solid #eee}.muted{color:#555}\n",
+        "frontend/app.js": app_js,
+        "tests/__init__.py": "",
+        "tests/test_audit.py": test_py,
+    }
+
+
+class ProjectArchitect:
+    """Generate a small multi-file project and run bounded static checks."""
+
+    def build(self, project_type: str = "finance_audit", out_dir: str | Path = ".", *,
+              name: str | None = None, spec: dict[str, Any] | None = None) -> dict[str, Any]:
+        spec = dict(spec or {})
+        project_type = (project_type or "finance_audit").strip().lower()
+        name = normalize_ws(name or spec.get("name") or "Finance Audit")
+        root = Path(out_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        if project_type not in {"finance_audit", "audit", "finance"}:
+            project_type = "finance_audit"
+        else:
+            project_type = "finance_audit"
+        templates = _finance_audit_templates(name, spec)
+        files = []
+        for rel, content in templates.items():
+            files.append(_write(root, rel, content))
+        scan = scan_project(root)
+        total_bytes = sum((root / f).stat().st_size for f in files if (root / f).exists())
+        report = {
+            "ok": bool(scan["ok"]),
+            "name": name,
+            "project_type": project_type,
+            "out_dir": str(root),
+            "files": files,
+            "file_count": len(files),
+            "total_bytes": int(total_bytes),
+            "scan": scan,
+            "endpoints": ["/api/health", "/api/rules", "/api/transactions", "/api/audit", "/api/findings", "/api/summary"],
+            "created": utc_now(),
+            "verification_kind": "static_analysis_bounded",
+        }
+        report_path = root / "build_report.json"
+        atomic_write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2))
+        report["build_report"] = str(report_path)
+        return report

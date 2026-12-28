@@ -615,6 +615,78 @@ def cmd_version(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- parser
+def cmd_learn_lang(args: argparse.Namespace) -> int:
+    engine = OmegaEngine(getattr(args, "home", None))
+    text = args.text
+    if not text:
+        if not args.path:
+            _err("learn-lang needs a path or --text")
+            return 1
+        p = Path(args.path)
+        if not p.exists():
+            _err(f"file not found: {p}")
+            return 1
+        result = engine.learn_language_file(p, lang=args.lang, topic=args.topic, title=args.title or p.name, save=not args.no_save)
+    else:
+        result = engine.learn_language_text(text, lang=args.lang, topic=args.topic, title=args.title or "inline", save=not args.no_save)
+    if getattr(args, "json", False):
+        _json_dump(result)
+    else:
+        print(f"language learned: lang={result.get('lang')} vocab={result.get('vocab')} aligned={result.get('aligned', 0)}")
+        if result.get("saved"):
+            print(f"saved: {result['saved']['total_bytes']} bytes")
+    return 0
+
+
+def cmd_devour_repo(args: argparse.Namespace) -> int:
+    engine = OmegaEngine(getattr(args, "home", None))
+    result = engine.devour_repo(args.source, max_files=args.max_files, max_file_bytes=args.max_file_bytes, save=not args.no_save)
+    if getattr(args, "json", False):
+        _json_dump(result)
+    else:
+        print(f"repo devoured: files={result.get('files_scanned')} skills_installed={result.get('skills_installed')} patterns={result.get('patterns_recorded')} docs={result.get('documents')}")
+        if result.get("errors"):
+            print(f"errors: {len(result['errors'])}")
+    return 0
+
+
+def cmd_auto_learn(args: argparse.Namespace) -> int:
+    engine = OmegaEngine(getattr(args, "home", None))
+    result = engine.auto_learn(topics=args.topics, languages=args.languages, max_runs=args.max_runs,
+                               pages_per_run=args.pages_per_run, include_langlinks=not args.no_langlinks,
+                               wiki_base_url=args.wiki_base_url, save=not args.no_save)
+    if getattr(args, "json", False):
+        _json_dump(result)
+    else:
+        print(f"auto-learn: runs={result.get('runs_count', 0)} topics={len(result.get('topics_seen', []))} langs={len(result.get('languages_seen', []))}")
+    return 0
+
+
+def cmd_build_project(args: argparse.Namespace) -> int:
+    spec = None
+    if args.spec:
+        s = args.spec
+        if s.startswith("@"):
+            spec = json.loads(Path(s[1:]).read_text(encoding="utf-8"))
+        else:
+            spec = json.loads(s)
+    # per spec: no --home => use ProjectArchitect directly without creating omega_data
+    home = getattr(args, "home", None)
+    if not home:
+        from omega_core.reasoning.project_architect import ProjectArchitect
+        result = ProjectArchitect().build(args.project_type, out_dir=args.out_dir, name=args.name, spec=spec)
+    else:
+        engine = OmegaEngine(getattr(args, "home", None))
+        result = engine.build_project(args.project_type, out_dir=args.out_dir, name=args.name, spec=spec, save=not args.no_save)
+    if getattr(args, "json", False):
+        _json_dump(result)
+    else:
+        scan = result.get("scan", {})
+        print(f"project built: {result.get('name')} files={result.get('file_count')} bytes={result.get('total_bytes')} ok={result.get('ok')}")
+        print(f"scan: high={scan.get('summary',{}).get('high',0)} medium={scan.get('summary',{}).get('medium',0)} verification={result.get('verification_kind')}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--home", default=argparse.SUPPRESS,
@@ -716,6 +788,45 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-register", action="store_true", help="verify but do not install a skill")
     p.add_argument("--no-save", action="store_true", help="do not persist after a successful invention")
     p.set_defaults(func=cmd_invent)
+
+    # learn-lang
+    p_learn_lang = sub.add_parser("learn-lang", parents=[common], help="Learn a language from raw text/file (no hardcoded grammar)")
+    p_learn_lang.add_argument("path", nargs="?", help="Text file path (omit with --text)")
+    p_learn_lang.add_argument("--text", help="Inline text to learn")
+    p_learn_lang.add_argument("--lang", help="Language hint/code (e.g. en, ar, zh)")
+    p_learn_lang.add_argument("--topic", help="Topic label used for cross-lingual alignment")
+    p_learn_lang.add_argument("--title", default="", help="Optional title")
+    p_learn_lang.add_argument("--no-save", action="store_true", help="Do not persist")
+
+    # devour-repo
+    p_devour_repo = sub.add_parser("devour-repo", parents=[common], help="Ingest local/GitHub repo into skills/patterns/memory")
+    p_devour_repo.add_argument("source", help="Local directory/file or GitHub repo URL")
+    p_devour_repo.add_argument("--max-files", type=int, default=200)
+    p_devour_repo.add_argument("--max-file-bytes", type=int, default=200000)
+    p_devour_repo.add_argument("--no-save", action="store_true", help="Do not persist")
+
+    # auto-learn
+    p_auto = sub.add_parser("auto-learn", parents=[common], help="Autonomous curiosity loop: Wikipedia/topics/languages")
+    p_auto.add_argument("--topics", nargs="*", default=None, help="Seed topics")
+    p_auto.add_argument("--languages", nargs="*", default=None, help="Seed languages (e.g. en ar zh)")
+    p_auto.add_argument("--max-runs", type=int, default=1)
+    p_auto.add_argument("--pages-per-run", type=int, default=2)
+    p_auto.add_argument("--no-langlinks", action="store_true")
+    p_auto.add_argument("--wiki-base-url", default=None, help="Optional Wikipedia base URL / mock server")
+    p_auto.add_argument("--no-save", action="store_true", help="Do not persist")
+
+    # build-project
+    p_build = sub.add_parser("build-project", parents=[common], help="Build a multi-file project (finance audit etc.)")
+    p_build.add_argument("project_type", nargs="?", default="finance_audit")
+    p_build.add_argument("--out", dest="out_dir", required=True, help="Output directory")
+    p_build.add_argument("--name", default=None, help="Project name")
+    p_build.add_argument("--spec", default=None, help="JSON spec string or @path.json")
+    p_build.add_argument("--no-save", action="store_true", help="Do not persist engine state")
+
+    p_learn_lang.set_defaults(func=cmd_learn_lang)
+    p_devour_repo.set_defaults(func=cmd_devour_repo)
+    p_auto.set_defaults(func=cmd_auto_learn)
+    p_build.set_defaults(func=cmd_build_project)
 
     p = sub.add_parser("skill", parents=[common], help="list/show/run permanently installed skills")
     skill_sub = p.add_subparsers(dest="skill_action", metavar="<action>", required=True)
