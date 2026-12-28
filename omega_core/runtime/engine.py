@@ -1211,7 +1211,7 @@ class OmegaEngine:
         return self.discourse.bridge_dialects(self.hg, self.hebbian, src_lang=src_lang, dst_lang=dst_lang,
                                               min_similarity=min_similarity, max_pairs=max_pairs)
 
-    def write_article(self, topic: str, *, lang: str = "ar", style: str = "formal",
+    def write_article(self, topic: str, *, lang: str | None = "auto", style: str = "formal",
                       max_paragraphs: int = 4, limit_claims: int = 6) -> dict[str, Any]:
         return self.discourse.write_article(topic, self.hg, lang=lang, style=style,
                                             max_paragraphs=max_paragraphs, limit_claims=limit_claims)

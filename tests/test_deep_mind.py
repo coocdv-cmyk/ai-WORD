@@ -124,3 +124,31 @@ def test_article_language_purity_arabic(tmp_path: Path):
     # should not contain long Latin injected words
     latin_runs = re.findall(r"[A-Za-z]{3,}", text)
     assert len(latin_runs) == 0, latin_runs
+
+def test_deep_ask_gathers_evidence_per_subquestion(tmp_path: Path):
+    engine = OmegaEngine(tmp_path / "home")
+    engine.learn_text("Rain causes floods. Floods damage roads. Roads enable transport.", title="infra", source="test")
+    res = engine.deep_ask("How does rain affect transport?")
+    assert res["ok"] is True
+    # 4 subquestions + 1 main-question evidence pass
+    assert len(res["evidence"]) == 5
+    assert all("query" in ev for ev in res["evidence"])
+    # merged evidence fed paths (at least some claims/causal/concepts across paths)
+    total_points = sum(len(p.get("points", [])) for p in res["paths"])
+    assert total_points >= 3
+
+
+def test_write_article_auto_detects_language(tmp_path: Path):
+    engine = OmegaEngine(tmp_path / "home")
+    engine.learn_text("Physics studies matter and energy. Energy causes motion.", title="Physics", source="test")
+    # no lang passed => should auto-detect English topic
+    art = engine.write_article("Physics and energy", style="formal", max_paragraphs=3)
+    assert art["ok"] is True
+    assert art["language"] == "en"
+    import re
+    assert not re.search(r"[؀-ۿ]", art["text"])
+
+    # Arabic topic auto-detected
+    art_ar = engine.write_article("\u0627\u0644\u0630\u0643\u0627\u0621 \u0627\u0644\u0627\u0635\u0637\u0646\u0627\u0639\u064a", style="formal", max_paragraphs=2)
+    assert art_ar["language"] == "ar"
+    assert re.search(r"[؀-ۿ]", art_ar["text"])

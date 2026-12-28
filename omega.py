@@ -915,7 +915,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_article = sub.add_parser("write-article", parents=[common], help="Write a multi-paragraph article from learned memory")
     p_article.add_argument("--topic", required=True)
     p_article.add_argument("--style", default="formal", choices=["formal", "egyptian", "technical"])
-    p_article.add_argument("--lang", default="ar")
+    p_article.add_argument("--lang", default=None, help="Language code (e.g. en, ar, zh). Auto-detected from topic when omitted.")
     p_article.add_argument("--max-paragraphs", type=int, default=4)
     p_article.add_argument("--no-save", action="store_true")
 

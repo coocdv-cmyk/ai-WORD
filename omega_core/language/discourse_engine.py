@@ -203,11 +203,35 @@ class DiscourseEngine:
         out = " ".join(kept).strip()
         return out
 
-    def write_article(self, topic: str, hg: Any, *, lang: str = "ar", style: str = "formal",
+    def _detect_lang(self, text: str, fallback: str = "en") -> str:
+        t = str(text or "")
+        # script-based fast detection (topic-first)
+        arabic = len(re.findall(r"[\u0600-\u06FF]", t))
+        latin = len(re.findall(r"[A-Za-z]", t))
+        cjk = len(re.findall(r"[\u4E00-\u9FFF]", t))
+        if arabic > 0 and arabic >= latin:
+            return "ar"
+        if cjk > 0 and cjk >= latin:
+            return "zh"
+        if latin > 0:
+            return "en"
+        # fallback to learner
+        try:
+            guess = self.learner.guess_language(t) if t.strip() else None
+            if guess and guess.get("lang") and float(guess.get("confidence") or 0.0) >= 0.2:
+                return str(guess["lang"]).lower()
+        except Exception:
+            pass
+        return fallback
+
+    def write_article(self, topic: str, hg: Any, *, lang: str | None = "auto", style: str = "formal",
                       max_paragraphs: int = 4, limit_claims: int = 6) -> dict[str, Any]:
         topic = normalize_space(topic)
         style = (style or "formal").strip().lower()
-        lang = (lang or "ar").strip().lower()
+        lang_norm = (lang or "auto").strip().lower()
+        if lang_norm in {"", "auto", "detect", "auto-detect"}:
+            lang_norm = self._detect_lang(topic, fallback="en")
+        lang = lang_norm
         claims = []
         try:
             claims = hg.search_claims(topic, limit=limit_claims)

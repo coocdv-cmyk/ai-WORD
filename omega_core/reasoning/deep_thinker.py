@@ -46,11 +46,27 @@ class System2Thinker:
 
     def _gather_evidence(self, query: str, *, limit: int = 8) -> dict[str, Any]:
         q = normalize_space(query)
-        evidence: dict[str, Any] = {"query": q, "claims": [], "causal": [], "logic": None, "math": None, "concepts": []}
+        evidence: dict[str, Any] = {"query": q, "claims": [], "causal": [], "logic": None, "math": None, "concepts": [], "associations": []}
+        # search by the subquery itself, then by a compact focus query for better recall
+        claims = []
         try:
-            claims = self.hg.search_claims(q, limit=limit)
+            claims = list(self.hg.search_claims(q, limit=limit) or [])
         except Exception:
             claims = []
+        toks = [t for t in tokenize(q)[:12] if len(t) > 2]
+        focus = " ".join(toks[:6]).strip()
+        if focus and focus.lower() != q.lower():
+            try:
+                more = list(self.hg.search_claims(focus, limit=limit) or [])
+            except Exception:
+                more = []
+            seen = {(c.get("subject"), c.get("relation"), c.get("object")) for c in claims}
+            for c in more:
+                k = (c.get("subject"), c.get("relation"), c.get("object"))
+                if k in seen:
+                    continue
+                seen.add(k)
+                claims.append(c)
         evidence["claims"] = claims[:limit]
 
         subjects: list[str] = []
@@ -212,7 +228,9 @@ class System2Thinker:
     def think(self, question: str, *, context: dict[str, Any] | None = None) -> dict[str, Any]:
         question = normalize_space(question)
         subquestions = self.decompose(question)
+        # gather evidence for each subquestion separately (required), then also main question
         evidence = [self._gather_evidence(sq, limit=6) for sq in subquestions]
+        evidence.append(self._gather_evidence(question, limit=8))
         agg: dict[str, Any] = {"claims": [], "causal": [], "logic": None, "math": None, "concepts": []}
         seen_claims: set[tuple[Any, Any, Any]] = set()
         for ev in evidence:
