@@ -627,7 +627,21 @@ def cmd_night_devour(args: argparse.Namespace) -> int:
             err = info.get("last_error")
             err_part = f" last_error={err!r}" if err else ""
             print(f"[night] run={info.get('run')} topic={info.get('topic')!r} lang={info.get('lang')} fetched={info.get('fetched',0)} docs_total={info.get('learned_docs')} errors={info.get('errors')} source={info.get('source','')}{err_part}")
-    result = daemon.run(max_hours=args.hours, max_runs=getattr(args, "max_runs", None), on_progress=on_progress)
+    try:
+        result = daemon.run(max_hours=args.hours, max_runs=getattr(args, "max_runs", None), on_progress=on_progress)
+    except KeyboardInterrupt:
+        saved = None
+        save_err = None
+        try:
+            saved = engine.save()
+        except Exception as exc:
+            save_err = str(exc)
+        msg = {"ok": False, "interrupted": True, "saved": saved, "save_error": save_err}
+        if getattr(args, "json", False):
+            _json_dump(msg)
+        else:
+            print(f"night-devour: interrupted; saved={bool(saved)} save_error={save_err}")
+        return 130
     if getattr(args, "json", False):
         _json_dump(result)
     else:
@@ -877,7 +891,7 @@ def build_parser() -> argparse.ArgumentParser:
     # night-devour
     p_night = sub.add_parser("night-devour", parents=[common], help="Run nightly devourer daemon (long-running, checkpointed)")
     p_night.add_argument("--hours", type=float, default=12.0)
-    p_night.add_argument("--checkpoint-mins", type=float, default=15.0)
+    p_night.add_argument("--checkpoint-mins", type=float, default=5.0)
     p_night.add_argument("--max-runs", type=int, default=None)
     p_night.add_argument("--wiki-base-url", default=None)
 

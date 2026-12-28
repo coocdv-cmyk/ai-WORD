@@ -220,3 +220,112 @@ def test_build_webapp_and_api_projects_and_ast_scan(tmp_path: Path):
         for mod in list(sys.modules):
             if mod == "backend" or mod.startswith("backend."):
                 del sys.modules[mod]
+
+
+def test_nightly_no_repeat_topics_and_dynamic_expansion(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        params = dict(request.url.params)
+        if "/api/rest_v1/page/summary/" in url:
+            title = url.rsplit("/", 1)[-1].replace("_", " ")
+            return httpx.Response(200, json={"title": title, "extract": f"{title} is important. {title} helps people learn.", "content_urls": {"desktop": {"page": url}}, "lang": "en"})
+        if "/w/api.php" in url:
+            title = params.get("titles") or params.get("gsrsearch") or params.get("srsearch") or "Topic"
+            if params.get("list") == "search":
+                return httpx.Response(200, json={"query": {"search": [{"title": title}]}})
+            if params.get("prop") == "langlinks":
+                return httpx.Response(200, json={"query": {"pages": {"1": {"langlinks": [{"lang": "ar", "*": "?????"}]}}}})
+            return httpx.Response(200, json={"query": {"pages": {"1": {"pageid": 1, "title": title, "extract": f"{title} is important. {title} improves understanding.", "fullurl": f"https://example.test/wiki/{title}", "langlinks": [{"lang":"ar","*":"?????"}]}}}})
+        return httpx.Response(404, json={"error": "not found"})
+
+    transport = httpx.MockTransport(handler)
+    engine = OmegaEngine(tmp_path / "home")
+    curriculum = [
+        {"topic": "software engineering", "lang": "en", "domain": "software"},
+        {"topic": "software engineering", "lang": "en", "domain": "software"},  # duplicate
+        {"topic": "algorithm", "lang": "en", "domain": "algorithms"},
+    ]
+    seen = []
+    daemon = NightlyDevourerDaemon(engine, hours=0.01, checkpoint_mins=60, checkpoint_docs=10,
+                                   max_home_fraction=0.9, curriculum=curriculum, transport=transport,
+                                   wiki_base_url="https://example.test",
+                                   sleep_fn=lambda s: None, max_runs=3, train_steps_per_checkpoint=0)
+    report = daemon.run(on_progress=lambda info: seen.append(info))
+    topics = [p.get("topic") for p in seen]
+    # duplicate should be skipped; expansion should fill in
+    assert topics[0] == "software engineering"
+    assert topics[1] == "algorithm"
+    assert len(topics) == 3
+    assert len(set((t or '').lower() for t in topics)) == 3
+    assert report["runs"] == 3
+
+
+def test_nightly_evolution_every_5_minutes_and_hook(tmp_path: Path, monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        params = dict(request.url.params)
+        title = params.get("titles") or params.get("gsrsearch") or params.get("srsearch") or "Topic"
+        if "/w/api.php" in url:
+            if params.get("list") == "search":
+                return httpx.Response(200, json={"query": {"search": [{"title": title}]}})
+            return httpx.Response(200, json={"query": {"pages": {"1": {"pageid": 1, "title": title, "extract": f"{title} is important. {title} improves understanding.", "fullurl": f"https://example.test/wiki/{title}", "langlinks": []}}}})
+        if "/api/rest_v1/page/summary/" in url:
+            title = url.rsplit("/", 1)[-1].replace("_", " ")
+            return httpx.Response(200, json={"title": title, "extract": f"{title} is important.", "content_urls": {"desktop": {"page": url}}, "lang": "en"})
+        return httpx.Response(404, json={"error": "not found"})
+
+    transport = httpx.MockTransport(handler)
+    engine = OmegaEngine(tmp_path / "home")
+    # defaults must be 5 minutes
+    d0 = NightlyDevourerDaemon(engine, transport=transport)
+    assert d0.checkpoint_mins == 5.0
+    assert d0.evolve_every_mins == 5.0
+
+    daemon = NightlyDevourerDaemon(engine, hours=1.0, checkpoint_mins=60, checkpoint_docs=10,
+                                   max_home_fraction=0.9, curriculum=[{"topic": "physics", "lang": "en", "domain": "physics"}],
+                                   transport=transport, wiki_base_url="https://example.test",
+                                   sleep_fn=lambda s: None, max_runs=1, train_steps_per_checkpoint=0,
+                                   evolve_every_mins=0.001)
+    # force evolution hook to run (enabled despite mock transport)
+    daemon.enable_evolution = True
+    called = {}
+    def fake_evolve_once(**kwargs):
+        called["yes"] = True
+        called["kwargs"] = kwargs
+        return {"ok": True, "skills": {"count": 0}}
+    monkeypatch.setattr(engine, "evolve_once", fake_evolve_once)
+
+    import omega_core.swarm.nightly_devourer as nd
+    t = {"v": 1000.0}
+    def fake_monotonic():
+        t["v"] += 1.0  # small steps so deadline is not exceeded immediately
+        return t["v"]
+    monkeypatch.setattr(nd.time, "monotonic", fake_monotonic)
+    report = daemon.run(max_runs=1)
+    assert called.get("yes") is True
+    assert any(cp.get("reason") == "evolution" for cp in report.get("checkpoints", []))
+
+
+def test_night_devour_cli_saves_on_keyboard_interrupt(tmp_path: Path, monkeypatch, capsys):
+    import omega as omega_cli
+    import omega_core.swarm.nightly_devourer as nd
+
+    class FakeDaemon:
+        def __init__(self, *a, **k):
+            self.engine = a[0]
+        def run(self, **kwargs):
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(nd, "NightlyDevourerDaemon", FakeDaemon)
+    home = tmp_path / "home"
+    # create engine state file path by saving once
+    engine = OmegaEngine(home)
+    engine.learn_text("Hello world. This is a test.", title="t", source="test")
+    engine.save()
+
+    args = type("A", (), {"home": str(home), "hours": 0.01, "checkpoint_mins": 5.0, "wiki_base_url": None, "json": False, "max_runs": 1})()
+    rc = omega_cli.cmd_night_devour(args)
+    out = capsys.readouterr().out
+    assert rc == 130
+    assert "interrupted" in out.lower()
+    assert (Path(home) / "hypergraph.omhg").exists()

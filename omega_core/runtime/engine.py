@@ -1062,6 +1062,24 @@ class OmegaEngine:
                     pass
             if len(synthesized) >= 10:
                 break
+        # autonomous invention attempt (bounded)
+        try:
+            inv = self.fp.invent({
+                "name": "safe_percent",
+                "description": "Compute percentage safely",
+                "examples": [{"args": [1, 4], "output": 25.0}, {"args": [1, 0], "output": 0.0}],
+            }, register=True, timeout=2.0, allow_side_effects=False)
+            if isinstance(inv, dict) and inv.get("ok") and inv.get("name"):
+                synthesized.append(inv.get("name"))
+        except Exception:
+            pass
+        # Hebbian reinforcement on recent learned concepts
+        try:
+            recent = [n.get("label","") for n in list(self.hg.nodes.values())[-30:] if n.get("kind") in ("concept","entity") and n.get("label")]
+            if recent:
+                self.hebbian.observe(" ".join(recent[:20]))
+        except Exception:
+            pass
         report["skills"] = {"synthesized": synthesized, "count": len(synthesized)}
 
         # 4) incremental BitNet training
@@ -1085,6 +1103,12 @@ class OmegaEngine:
         except Exception as exc:
             report["compact"] = {"ok": False, "error": str(exc)}
 
+        # self-verification (bounded)
+        try:
+            st = self.status()
+            report["self_check"] = {"ok": True, "documents": ((st.get("hypergraph") or {}).get("documents")), "nodes": ((st.get("hypergraph") or {}).get("nodes"))}
+        except Exception as exc:
+            report["self_check"] = {"ok": False, "error": str(exc)}
         report["finished"] = utc_now()
         report["status"] = self.status()
         return report

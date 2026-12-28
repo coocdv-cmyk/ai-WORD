@@ -172,3 +172,26 @@ def test_web_ui_dissect_endpoint(tmp_path: Path, monkeypatch):
     assert "code" in data["layers"]
     assert "api" in data["layers"]
     assert "knowledge" in data["layers"]
+
+
+def test_evolve_once_self_check_and_compaction(tmp_path: Path, monkeypatch):
+    engine = OmegaEngine(tmp_path / "home")
+    engine.learn_text("Physics studies matter and energy. Energy causes motion.", title="Physics", source="test")
+
+    import omega_core.runtime.engine as eng_mod
+    class FakeDev(eng_mod.UniversalDevourer.__class__ if False else object):
+        pass
+    # monkeypatch bulk sources to no-network
+    import omega_core.swarm.universal_devourer as ud
+    class FakeDev2(ud.UniversalDevourer):
+        def devour_wikipedia_bulk(self, *a, **k):
+            return {"fetched": 0, "documents": [], "errors": []}
+        def devour_arxiv_bulk(self, *a, **k):
+            return {"fetched": 0, "documents": [], "errors": []}
+    monkeypatch.setattr(eng_mod, "UniversalDevourer", FakeDev2)
+
+    rep = engine.evolve_once(topics=["physics"], languages=["en"], urls=[], train_steps=0)
+    assert rep["ok"] is True
+    assert "self_check" in rep
+    assert rep["self_check"]["ok"] is True
+    assert "compact" in rep
