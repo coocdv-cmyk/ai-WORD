@@ -60,7 +60,7 @@ class WikipediaClient:
 
     def __init__(self, lang: str = "en", *, base_url: str | None = None,
                  timeout: float = 10.0, transport: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None,
-                 user_agent: str = "OmegaCore/2.0 (local research)"):
+                 user_agent: str = "OmegaSingularityBot/1.0 (https://github.com/coocdv-cmyk/ai-WORD; research@example.org) OmegaCore/2.0"):
         self.lang = (lang or "en").strip().lower()
         if base_url:
             self.base_url = base_url.rstrip("/")
@@ -92,6 +92,8 @@ class WikipediaClient:
             raise RuntimeError(f"wikipedia summary failed: {exc}") from exc
         if r.status_code == 404:
             return None
+        if r.status_code in {403, 429} or r.status_code >= 500:
+            raise RuntimeError(f"wikipedia summary HTTP {r.status_code}: {(r.text or '')[:200]}")
         r.raise_for_status()
         data = r.json()
         return {
@@ -117,6 +119,8 @@ class WikipediaClient:
             raise RuntimeError(f"wikipedia extract failed: {exc}") from exc
         if r.status_code == 404:
             return None
+        if r.status_code in {403, 429} or r.status_code >= 500:
+            raise RuntimeError(f"wikipedia extract HTTP {r.status_code}: {(r.text or '')[:200]}")
         r.raise_for_status()
         data = r.json()
         pages = ((data.get("query") or {}).get("pages") or {})
@@ -146,13 +150,21 @@ class WikipediaClient:
             raise RuntimeError(f"wikipedia search failed: {exc}") from exc
         if r.status_code == 404:
             return []
+        if r.status_code in {403, 429} or r.status_code >= 500:
+            raise RuntimeError(f"wikipedia search HTTP {r.status_code}: {(r.text or '')[:200]}")
         r.raise_for_status()
         data = r.json()
         out = []
         for item in ((data.get("query") or {}).get("search") or []):
-            title = item.get("title")
+            raw_title = item.get("title")
+            if isinstance(raw_title, list):
+                raw_title = raw_title[0] if raw_title else None
+            title = str(raw_title).strip() if raw_title is not None else ""
             if title:
-                out.append({"title": title, "snippet": normalize_space(re.sub("<[^>]+>", " ", item.get("snippet") or "")),
+                snippet = item.get("snippet") or ""
+                if isinstance(snippet, list):
+                    snippet = " ".join(str(x) for x in snippet)
+                out.append({"title": title, "snippet": normalize_space(re.sub("<[^>]+>", " ", str(snippet))),
                             "lang": self.lang, "source": "wikipedia_search"})
         return out
 
@@ -169,6 +181,8 @@ class WikipediaClient:
             raise RuntimeError(f"wikipedia langlinks failed: {exc}") from exc
         if r.status_code == 404:
             return []
+        if r.status_code in {403, 429} or r.status_code >= 500:
+            raise RuntimeError(f"wikipedia langlinks HTTP {r.status_code}: {(r.text or '')[:200]}")
         r.raise_for_status()
         data = r.json()
         pages = ((data.get("query") or {}).get("pages") or {})
@@ -509,23 +523,37 @@ class UniversalDevourer(SwarmDevourer):
             except Exception as exc:
                 report["errors"].append(f"{l}:{title}: {exc}")
                 continue
-            if not page or not (page.get("extract") or "").strip():
+            if not page:
                 report["skipped"] += 1
                 continue
-            text = page.get("extract") or ""
+            raw_extract = page.get("extract") or ""
+            if isinstance(raw_extract, list):
+                raw_extract = "\n".join(str(x) for x in raw_extract if x)
+            text = str(raw_extract)
+            if not text.strip():
+                report["skipped"] += 1
+                continue
+            raw_title = page.get("title") or title
+            if isinstance(raw_title, list):
+                raw_title = raw_title[0] if raw_title else title
+            page_title = str(raw_title).strip() or str(title)
+            raw_url = page.get("url") or f"wikipedia://{l}/{page_title}"
+            if isinstance(raw_url, list):
+                raw_url = raw_url[0] if raw_url else f"wikipedia://{l}/{page_title}"
+            page_url = str(raw_url)
             doc = {
-                "url": page.get("url") or f"wikipedia://{l}/{title}",
-                "final_url": page.get("url") or f"wikipedia://{l}/{title}",
-                "title": page.get("title") or title,
+                "url": page_url,
+                "final_url": page_url,
+                "title": page_title,
                 "text": text,
                 "source": "wikipedia",
-                "lang": l,
-                "topic": topic,
+                "lang": str(l),
+                "topic": str(topic) if not isinstance(topic, list) else " ".join(str(x) for x in topic),
                 "status": 200,
             }
-            report["titles"].append(page.get("title") or title)
+            report["titles"].append(page_title)
             report["fetched"] += 1
-            report["documents"].append({"title": doc["title"], "lang": l, "url": doc["url"], "chars": len(text), "topic": topic})
+            report["documents"].append({"title": doc["title"], "lang": l, "url": doc["url"], "chars": len(text), "topic": doc["topic"]})
             if on_document and learn:
                 try:
                     on_document(doc)
@@ -535,15 +563,18 @@ class UniversalDevourer(SwarmDevourer):
             # langlinks
             if include_langlinks:
                 try:
-                    links = c.langlinks(page.get("title") or title, limit=8)
+                    links = c.langlinks(page_title, limit=8)
                 except Exception:
                     links = []
                 for ll in links:
                     ll_lang = str(ll.get("lang") or "").strip().lower()
-                    ll_title = str(ll.get("title") or "").strip()
+                    raw_ll = ll.get("title") or ll.get("*") or ""
+                    if isinstance(raw_ll, list):
+                        raw_ll = raw_ll[0] if raw_ll else ""
+                    ll_title = str(raw_ll).strip()
                     if not ll_lang or not ll_title:
                         continue
-                    report["langlinks"].append({"lang": ll_lang, "title": ll_title, "source_title": page.get("title") or title})
+                    report["langlinks"].append({"lang": ll_lang, "title": ll_title, "source_title": page_title})
                     if len(queue) < max_titles * 3:
                         k2 = f"{ll_lang}|{ll_title.lower()}"
                         if k2 not in seen:
@@ -713,7 +744,7 @@ class UniversalDevourer(SwarmDevourer):
         base_topics = list(topics) if topics else ["water", "photosynthesis", "memory", "energy", "algorithm"]
         for t in base_topics:
             topic_q.append((str(t), langs[0]))
-        report: dict[str, Any] = {"kind": "auto_learn", "runs": [], "languages_seen": list(langs), "topics_seen": []}
+        report: dict[str, Any] = {"kind": "auto_learn", "runs": [], "languages_seen": list(langs), "topics_seen": [], "errors": []}
         runs = 0
         seen_topics: set[str] = set()
         while topic_q and runs < max(1, int(max_runs)):
@@ -729,8 +760,12 @@ class UniversalDevourer(SwarmDevourer):
                                              on_document=on_document, learn=True, max_titles=max(1, int(pages_per_run)),
                                              base_url=wiki_base_url)
             except Exception as exc:
-                wiki = {"error": str(exc)}
+                err = f"{type(exc).__name__}: {exc}"
+                wiki = {"error": err, "errors": [err], "fetched": 0, "documents": [], "langlinks": []}
+                report["errors"].append({"topic": topic, "lang": lang, "error": err})
             run["wikipedia"] = wiki
+            for err in (wiki.get("errors") or []) if isinstance(wiki, dict) else []:
+                report["errors"].append({"topic": topic, "lang": lang, "error": str(err)})
             # discover new topics from keywords of fetched docs
             for doc in (wiki.get("documents") or []) if isinstance(wiki, dict) else []:
                 title = str(doc.get("title") or "")

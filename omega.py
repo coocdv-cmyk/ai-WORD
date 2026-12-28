@@ -19,6 +19,7 @@ Usage examples::
 from __future__ import annotations
 
 import argparse
+import os
 import asyncio
 import json
 import sys
@@ -623,7 +624,9 @@ def cmd_night_devour(args: argparse.Namespace) -> int:
                                    wiki_base_url=getattr(args, "wiki_base_url", None))
     def on_progress(info):
         if not getattr(args, "json", False):
-            print(f"[night] run={info.get('run')} topic={info.get('topic')} lang={info.get('lang')} docs={info.get('learned_docs')} errors={info.get('errors')}")
+            err = info.get("last_error")
+            err_part = f" last_error={err!r}" if err else ""
+            print(f"[night] run={info.get('run')} topic={info.get('topic')!r} lang={info.get('lang')} fetched={info.get('fetched',0)} docs_total={info.get('learned_docs')} errors={info.get('errors')} source={info.get('source','')}{err_part}")
     result = daemon.run(max_hours=args.hours, max_runs=getattr(args, "max_runs", None), on_progress=on_progress)
     if getattr(args, "json", False):
         _json_dump(result)
@@ -932,7 +935,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_utf8_output() -> None:
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetConsoleOutputCP(65001)
+            kernel32.SetConsoleCP(65001)
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_output()
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "command", None):

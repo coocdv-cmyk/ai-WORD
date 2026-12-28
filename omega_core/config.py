@@ -28,6 +28,6 @@ BITNET_LAYERS = 2
 BITNET_VOCAB = 256
 
 # Crawler safety defaults.
-CRAWL_USER_AGENT = "OmegaCore/1.0 (local research; robots-aware; contact: local-operator)"
+CRAWL_USER_AGENT = "OmegaSingularityBot/1.0 (https://github.com/coocdv-cmyk/ai-WORD; local-research@example.org) OmegaCore/2.0"
 CRAWL_TIMEOUT = 15.0
 CRAWL_MAX_BYTES = 1_500_000

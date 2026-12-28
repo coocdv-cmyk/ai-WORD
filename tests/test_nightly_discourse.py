@@ -93,6 +93,106 @@ def test_nightly_devourer_mock_transport_checkpoint_and_storage_guard(tmp_path: 
     assert (tmp_path / "home" / "hypergraph.omhg").exists()
 
 
+def test_nightly_devourer_surfaces_http_errors(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"error": "blocked"}, text="Forbidden")
+
+    transport = httpx.MockTransport(handler)
+    engine = OmegaEngine(tmp_path / "home")
+    seen = []
+    daemon = NightlyDevourerDaemon(engine, hours=0.0005, checkpoint_mins=1.0, checkpoint_docs=10,
+                                   max_home_fraction=0.9, transport=transport, wiki_base_url="https://example.test",
+                                   sleep_fn=lambda s: None, max_runs=2)
+    report = daemon.run(on_progress=lambda info: seen.append(info))
+    assert report["ok"] is True
+    assert report["runs"] == 2
+    # errors must be recorded, not silently swallowed
+    assert len(report["errors"]) >= 1
+    assert any("403" in str(e.get("error", "")) for e in report["errors"])
+    # progress must expose last_error
+    assert any(p.get("last_error") for p in seen)
+
+
+def test_nightly_devourer_multilang_en_ar_zh_no_typeerror(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        params = dict(request.url.params)
+        lang = "ar" if "ar.wikipedia" in url else ("zh" if "zh.wikipedia" in url else "en")
+        if "/api/rest_v1/page/summary/" in url:
+            title = url.rsplit("/", 1)[-1].replace("_", " ")
+            if lang == "ar":
+                text = "????? ????????? ??? ???. ????? ??? ???? ???????."
+            elif lang == "zh":
+                text = "??????????????????"
+            else:
+                text = f"{title} is important. It helps people learn."
+            return httpx.Response(200, json={"title": title, "extract": text, "content_urls": {"desktop": {"page": url}}, "lang": lang})
+        if "/w/api.php" in url:
+            if params.get("list") == "search":
+                t = params.get("srsearch", "Topic")
+                return httpx.Response(200, json={"query": {"search": [{"title": t, "snippet": t}]}})
+            if params.get("prop") == "langlinks":
+                return httpx.Response(200, json={"query": {"pages": {"1": {"langlinks": [{"lang": "en", "*": "Topic"}, {"lang": "ar", "*": "?????"}]}}}})
+            title = params.get("titles", "Topic")
+            if lang == "ar":
+                text = "????? ????????? ??? ???. ????? ??? ???? ???????."
+            elif lang == "zh":
+                text = "??????????????????"
+            else:
+                text = f"{title} is important. It improves understanding."
+            return httpx.Response(200, json={"query": {"pages": {"1": {"pageid": 1, "title": title, "extract": text, "fullurl": f"https://{lang}.wikipedia.org/wiki/{title}"}}}})
+        return httpx.Response(404, json={"error": "not found"})
+
+    transport = httpx.MockTransport(handler)
+    engine = OmegaEngine(tmp_path / "home")
+    curriculum = [
+        {"topic": "software engineering", "lang": "en", "domain": "software"},
+        {"topic": "????? ?????????", "lang": "ar", "domain": "software"},
+        {"topic": "???? ????? ???????", "lang": "ar", "domain": "egyptian"},
+        {"topic": "????", "lang": "zh", "domain": "software"},
+    ]
+    seen = []
+    daemon = NightlyDevourerDaemon(engine, hours=0.01, checkpoint_mins=60, checkpoint_docs=10,
+                                   max_home_fraction=0.9, curriculum=curriculum, transport=transport,
+                                   wiki_base_url="https://{lang}.wikipedia.org",
+                                   sleep_fn=lambda s: None, max_runs=4)
+    report = daemon.run(on_progress=lambda info: seen.append(info))
+    assert report["ok"] is True
+    assert report["runs"] == 4
+    assert report["learned_docs"] >= 4
+    assert not any("TypeError" in str(e.get("error", "")) for e in report["errors"])
+    assert not any("not 'list'" in str(e.get("error", "")) for e in report["errors"])
+    langs = {p.get("lang") for p in seen}
+    assert {"en", "ar", "zh"}.issubset(langs)
+
+
+def test_nightly_devourer_swarm_fallback_handles_list_fetched(tmp_path: Path, monkeypatch):
+    # Regression: SwarmDevourer returns fetched as a list; fallback must not crash with TypeError.
+    engine = OmegaEngine(tmp_path / "home")
+    daemon = NightlyDevourerDaemon(engine, hours=0.01, checkpoint_mins=60, checkpoint_docs=10,
+                                   transport=None, wiki_base_url="https://example.invalid",
+                                   sleep_fn=lambda s: None, max_runs=1)
+
+    class FakeSwarm:
+        def __init__(self, **kw):
+            pass
+        def crawl_sync(self, seeds, on_document=None, query=None, **kw):
+            if on_document:
+                on_document({"title": "t", "text": "hello world " * 20, "source": "web", "url": "https://x.test", "final_url": "https://x.test", "lang": "en"})
+            return {"ok": True, "fetched": [{"url": "https://x.test"}], "pages_fetched": 1, "errors": []}
+
+    import omega_core.swarm.nightly_devourer as nd
+    monkeypatch.setattr(nd, "SwarmDevourer", FakeSwarm)
+    monkeypatch.setattr(nd.UniversalDevourer, "devour_wikipedia", lambda *a, **k: {"fetched": 0, "errors": [], "documents": [], "langlinks": []})
+    # avoid real arXiv network in this regression test
+    monkeypatch.setattr(daemon, "_fallback_arxiv", lambda *a, **k: {"ok": False, "fetched": 0, "skipped": "test"})
+
+    report = daemon.run()
+    assert report["runs"] == 1
+    assert report["learned_docs"] >= 1
+    assert not any("not 'list'" in str(e.get("error", "")) for e in report["errors"])
+
+
 def test_build_webapp_and_api_projects_and_ast_scan(tmp_path: Path):
     arch = ProjectArchitect()
     web = arch.build("webapp", out_dir=tmp_path / "webapp", name="My WebApp", spec={})

@@ -5,8 +5,11 @@ import random
 import time
 from typing import Any, Callable
 
+import httpx
+
 from ..utils import dir_size, utc_now
-from .universal_devourer import UniversalDevourer, WikipediaClient
+from .crawler import ArxivSeeder, SwarmDevourer
+from .universal_devourer import UniversalDevourer
 
 
 DEFAULT_CURRICULUM: list[dict[str, str]] = [
@@ -17,20 +20,33 @@ DEFAULT_CURRICULUM: list[dict[str, str]] = [
     {"topic": "accounting", "lang": "en", "domain": "finance"},
     {"topic": "audit", "lang": "en", "domain": "finance"},
     {"topic": "medicine", "lang": "en", "domain": "medicine"},
-    {"topic": "هندسة البرمجيات", "lang": "ar", "domain": "software"},
-    {"topic": "الرياضيات", "lang": "ar", "domain": "math"},
-    {"topic": "المحاسبة", "lang": "ar", "domain": "finance"},
-    {"topic": "الطب", "lang": "ar", "domain": "medicine"},
-    {"topic": "الفيزياء", "lang": "ar", "domain": "physics"},
-    {"topic": "ازاي تتعلم البرمجة", "lang": "ar", "domain": "egyptian"},
-    {"topic": "المذاكرة والذاكرة", "lang": "ar", "domain": "egyptian"},
-    {"topic": "人工智能", "lang": "zh", "domain": "software"},
-    {"topic": "数学", "lang": "zh", "domain": "math"},
+    {"topic": "????? ?????????", "lang": "ar", "domain": "software"},
+    {"topic": "?????????", "lang": "ar", "domain": "math"},
+    {"topic": "????????", "lang": "ar", "domain": "finance"},
+    {"topic": "????", "lang": "ar", "domain": "medicine"},
+    {"topic": "????????", "lang": "ar", "domain": "physics"},
+    {"topic": "???? ????? ???????", "lang": "ar", "domain": "egyptian"},
+    {"topic": "???????? ????????", "lang": "ar", "domain": "egyptian"},
+    {"topic": "????", "lang": "zh", "domain": "software"},
+    {"topic": "??", "lang": "zh", "domain": "math"},
 ]
 
-DEFAULT_REPOS = [
-    # small/public examples can be replaced by local paths; daemon accepts local dirs too
+DEFAULT_REPOS: list[str] = []
+
+FALLBACK_SEEDS = [
+    "https://en.wikipedia.org/wiki/Software_engineering",
+    "https://en.wikipedia.org/wiki/Algorithm",
+    "https://en.wikipedia.org/wiki/Physics",
+    "https://en.wikipedia.org/wiki/Mathematics",
+    "https://en.wikipedia.org/wiki/Accounting",
+    "https://en.wikipedia.org/wiki/Medicine",
+    "https://docs.python.org/3/tutorial/index.html",
+    "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+    "https://www.rfc-editor.org/rfc/rfc9110",
+    "https://arxiv.org/list/cs/recent",
 ]
+
+DEFAULT_USER_AGENT = "OmegaSingularityBot/1.0 (https://github.com/coocdv-cmyk/ai-WORD; contact: local-research@example.org)"
 
 
 class NightlyDevourerDaemon:
@@ -65,7 +81,6 @@ class NightlyDevourerDaemon:
         ratio = (used / limit) if limit else 0.0
         result = {"used_bytes": used, "limit_bytes": limit, "ratio": round(ratio, 4), "pruned": False}
         if limit and ratio >= self.max_home_fraction:
-            # prune low-confidence knowledge and save
             try:
                 pruned = self.engine.hg.prune_low_confidence(min_confidence=0.35, min_weight=1.0)
             except Exception as exc:
@@ -90,7 +105,6 @@ class NightlyDevourerDaemon:
         return {"reason": reason, "saved": saved, "error": error, "guard": guard, "at": utc_now()}
 
     def _consolidate_skills(self) -> dict[str, Any]:
-        # bounded consolidation: ensure a few safe built-in utility skills exist
         builtins = {
             "normalize_number": "def normalize_number(x):\n    try:\n        return float(x)\n    except Exception:\n        return 0.0\n",
             "safe_ratio": "def safe_ratio(a, b):\n    try:\n        b = float(b)\n        return float(a) / b if b else 0.0\n    except Exception:\n        return 0.0\n",
@@ -101,9 +115,79 @@ class NightlyDevourerDaemon:
                 rec = self.engine.skills.install(name, code, metadata={"source": "nightly_consolidation"})
                 installed.append(rec.get("name"))
             except Exception:
-                # already exists or rejected; ignore
                 pass
         return {"installed": installed, "count": len(installed)}
+
+    @staticmethod
+    def _as_text(value: Any, default: str = "") -> str:
+        if value is None:
+            return default
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (list, tuple)):
+            return " ".join(str(v) for v in value if v is not None)
+        return str(value)
+
+    def _learn_doc(self, doc: dict[str, Any], *, topic: str) -> None:
+        if not isinstance(doc, dict):
+            return
+        self.engine.learn_text(
+            self._as_text(doc.get("text"), ""),
+            title=self._as_text(doc.get("title"), ""),
+            source=self._as_text(doc.get("source"), "web"),
+            url=self._as_text(doc.get("final_url") or doc.get("url"), ""),
+            topic=self._as_text(topic, ""),
+            lang_hint=self._as_text(doc.get("lang"), ""))
+
+    def _fallback_arxiv(self, topic: str, *, max_results: int = 2) -> dict[str, Any]:
+        # network fallback; when a mock transport is provided we skip to avoid mismatched mock routes
+        if self.transport is not None:
+            return {"ok": False, "fetched": 0, "skipped": "transport_provided"}
+        try:
+            seeder = ArxivSeeder(user_agent=DEFAULT_USER_AGENT, timeout=12.0, max_results=max_results)
+            items = seeder.search(topic, max_results=max_results)
+        except Exception as exc:
+            return {"ok": False, "fetched": 0, "error": str(exc)}
+        fetched = 0
+        errors = []
+        for item in items:
+            text = ((item.get("title") or "") + "\n\n" + (item.get("summary") or "")).strip()
+            if not text:
+                continue
+            try:
+                self._learn_doc({"title": item.get("title"), "text": text, "source": "arxiv",
+                                 "url": item.get("url"), "final_url": item.get("url"), "lang": "en"}, topic=topic)
+                fetched += 1
+            except Exception as exc:
+                errors.append(str(exc))
+        return {"ok": fetched > 0, "fetched": fetched, "errors": errors, "items": len(items)}
+
+    def _fallback_swarm(self, topic: str, *, max_pages: int = 2) -> dict[str, Any]:
+        # For real runs (no transport) use live seeds with follow_links. For tests with transport, skip
+        # because mock routes won't match arbitrary seeds.
+        if self.transport is not None:
+            return {"ok": False, "fetched": 0, "skipped": "transport_provided"}
+        seeds = list(FALLBACK_SEEDS[:6])
+        # add a wikipedia page for the topic as a real seed (best-effort)
+        safe = topic.replace(" ", "_")
+        seeds.insert(0, f"https://en.wikipedia.org/wiki/{safe}")
+        try:
+            swarm = SwarmDevourer(user_agent=DEFAULT_USER_AGENT, max_pages=max_pages, max_depth=1,
+                                  time_budget=20.0, follow_links=True, same_domain_only=False,
+                                  self_seed=False, transport=None)
+            result = swarm.crawl_sync(seeds, on_document=lambda doc: self._learn_doc(doc, topic=topic), query=topic)
+        except Exception as exc:
+            return {"ok": False, "fetched": 0, "error": str(exc)}
+        raw_fetched = result.get("fetched")
+        if isinstance(raw_fetched, list):
+            fetched_count = len(raw_fetched)
+        else:
+            fetched_count = int(raw_fetched or 0)
+        # SwarmDevourer reports use pages_fetched as the numeric count
+        if not fetched_count:
+            fetched_count = int(result.get("pages_fetched") or 0)
+        errs = result.get("errors") or []
+        return {"ok": fetched_count > 0, "fetched": fetched_count, "errors": errs[:10], "seeds": seeds[:3]}
 
     def run(self, *, max_hours: float | None = None, max_runs: int | None = None,
             on_progress: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
@@ -120,7 +204,6 @@ class NightlyDevourerDaemon:
         topics_seen: list[str] = []
         backoff = 1.0
 
-        # initial checkpoint/guard
         checkpoints.append(self._checkpoint("start"))
 
         i = 0
@@ -133,31 +216,82 @@ class NightlyDevourerDaemon:
             lang = item.get("lang", "en")
             domain = item.get("domain", "")
             topics_seen.append(topic)
+            fetched = 0
+            last_error = None
+            source_used = "wikipedia"
             try:
-                dev = UniversalDevourer(user_agent=getattr(self.engine, "user_agent", "OmegaCore/1.0"), transport=self.transport)
+                dev = UniversalDevourer(user_agent=getattr(self.engine, "user_agent", DEFAULT_USER_AGENT), transport=self.transport)
                 wiki = dev.devour_wikipedia(topics=[topic], lang=lang, include_langlinks=True,
-                                            on_document=lambda doc: self.engine.learn_text(
-                                                doc.get("text", ""), title=doc.get("title", ""), source=doc.get("source", "wikipedia"),
-                                                url=doc.get("final_url") or doc.get("url", ""), topic=topic, lang_hint=doc.get("lang")),
+                                            on_document=lambda doc, topic=topic: self._learn_doc(doc, topic=topic),
                                             learn=True, max_titles=1, base_url=self.wiki_base_url)
-                fetched = int(wiki.get("fetched") or 0)
+                raw_fetched = (wiki or {}).get("fetched")
+                fetched = len(raw_fetched) if isinstance(raw_fetched, list) else int(raw_fetched or 0)
+                wiki_errors = list((wiki or {}).get("errors") or [])
+                for err in wiki_errors:
+                    errors.append({"at": utc_now(), "topic": topic, "lang": lang, "source": "wikipedia", "error": str(err)})
+                    last_error = str(err)
+
+                # Multi-source fallback when wikipedia yields nothing
+                if fetched == 0:
+                    ar = self._fallback_arxiv(topic, max_results=2)
+                    ar_raw = ar.get("fetched")
+                    ar_f = len(ar_raw) if isinstance(ar_raw, list) else int(ar_raw or 0)
+                    if ar_f > 0:
+                        fetched += ar_f
+                        source_used = "arxiv"
+                    for err in (ar.get("errors") or []):
+                        errors.append({"at": utc_now(), "topic": topic, "lang": lang, "source": "arxiv", "error": str(err)})
+                        last_error = str(err)
+                    if ar.get("error"):
+                        errors.append({"at": utc_now(), "topic": topic, "lang": lang, "source": "arxiv", "error": str(ar.get("error"))})
+                        last_error = str(ar.get("error"))
+
+                if fetched == 0:
+                    sw = self._fallback_swarm(topic, max_pages=2)
+                    sw_raw = sw.get("fetched")
+                    sw_f = len(sw_raw) if isinstance(sw_raw, list) else int(sw_raw or 0)
+                    if sw_f > 0:
+                        fetched += sw_f
+                        source_used = "swarm"
+                    for err in (sw.get("errors") or []):
+                        err_s = err.get("error") if isinstance(err, dict) else str(err)
+                        errors.append({"at": utc_now(), "topic": topic, "lang": lang, "source": "swarm", "error": str(err_s)})
+                        last_error = str(err_s)
+                    if sw.get("error"):
+                        errors.append({"at": utc_now(), "topic": topic, "lang": lang, "source": "swarm", "error": str(sw.get("error"))})
+                        last_error = str(sw.get("error"))
+
                 learned_docs += fetched
                 docs_since_checkpoint += fetched
                 runs += 1
                 backoff = 1.0
+
+                # avoid busy-loop on empty cycles
+                if fetched == 0:
+                    self.sleep_fn(2.0 + random.random() * 2.0)
+
                 if on_progress:
                     try:
-                        on_progress({"run": runs, "topic": topic, "lang": lang, "learned_docs": learned_docs, "fetched": fetched, "errors": len(errors)})
+                        on_progress({
+                            "run": runs, "topic": topic, "lang": lang, "domain": domain,
+                            "learned_docs": learned_docs, "fetched": fetched, "errors": len(errors),
+                            "last_error": last_error, "source": source_used,
+                        })
                     except Exception:
                         pass
             except Exception as exc:
-                errors.append({"at": utc_now(), "topic": topic, "lang": lang, "error": str(exc)})
-                # exponential backoff but keep running
+                err_s = f"{type(exc).__name__}: {exc}"
+                errors.append({"at": utc_now(), "topic": topic, "lang": lang, "source": "loop", "error": err_s})
+                last_error = err_s
+                runs += 1
+                if on_progress:
+                    try:
+                        on_progress({"run": runs, "topic": topic, "lang": lang, "learned_docs": learned_docs, "fetched": 0, "errors": len(errors), "last_error": last_error, "source": "error"})
+                    except Exception:
+                        pass
                 self.sleep_fn(min(backoff, 30.0))
                 backoff = min(backoff * 2.0, 60.0)
-                runs += 1
-                # continue loop
-            # periodic consolidation
+
             if runs % 10 == 0:
                 try:
                     self._consolidate_skills()
@@ -170,10 +304,8 @@ class NightlyDevourerDaemon:
                 docs_since_checkpoint = 0
                 next_checkpoint = now + max(0.1, self.checkpoint_mins) * 60.0
 
-            # be polite/tiny sleep to avoid hot loop in tests
             self.sleep_fn(0.0)
 
-        # final checkpoint
         checkpoints.append(self._checkpoint("end"))
         return {
             "ok": True,
