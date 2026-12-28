@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import httpx
+
+from omega_core.runtime.engine import OmegaEngine
+from omega_core.swarm.nightly_devourer import NightlyDevourerDaemon
+from omega_core.reasoning.project_architect import ProjectArchitect
+
+
+def test_egyptian_dialect_detection_and_bridge_tmp(tmp_path: Path):
+    engine = OmegaEngine(tmp_path / "home")
+
+    egyptian = [
+        "ازاي تعمل كده يا صاحبي؟ الموضوع ده سهل اوي.",
+        "انا عايز اروح المشوار دلوقتي ومش عارف الطريق.",
+        "هو ده الصح ولا ايه؟ بص كده هتفهم.",
+    ]
+    formal = [
+        "كيف يمكنك القيام بذلك يا صديقي؟ هذا الموضوع سهل للغاية.",
+        "أريد الذهاب إلى المشوار الآن ولا أعرف الطريق.",
+        "هل هذا صحيح أم لا؟ انظر هكذا ستفهم.",
+    ]
+    for t in egyptian:
+        engine.observe_style(t, "egyptian", lang="arz")
+    for t in formal:
+        engine.observe_style(t, "formal", lang="ar")
+
+    det = engine.detect_style("ازاي اذاكر بسرعة؟ أنا مش فاهم", lang="arz")
+    scores = {s["style"]: s["score"] for s in det.get("scores", [])}
+    assert scores.get("egyptian", 0) >= scores.get("formal", 0)
+
+    # bridge dialect tokens to MSA using learned vectors/context + shared roots
+    engine.learn_text("الولد راح المدرسة ومش عايز يذاكر الطريق", title="eg", source="test", lang_hint="arz", topic="study")
+    engine.learn_text("الولد ذهب إلى المدرسة ولا يريد أن يذاكر الطريق", title="msa", source="test", lang_hint="ar", topic="study")
+    assert "arz" in engine.language.languages
+    assert "ar" in engine.language.languages
+    bridge = engine.bridge_dialects("arz", "ar", min_similarity=0.0, max_pairs=20)
+    assert bridge["ok"] is True
+    assert bridge["links"] >= 1
+
+
+def test_write_article_multi_paragraph(tmp_path: Path):
+    engine = OmegaEngine(tmp_path / "home")
+    engine.learn_text("الماء ضروري للحياة. الماء يدعم الصحة. نقص الماء يسبب الجفاف. الجفاف يضر الجسم.", title="water", source="test", lang_hint="ar")
+    engine.learn_text("الرياضة تحسن الصحة. الرياضة تقلل التوتر. التوتر يضر النوم.", title="sport", source="test", lang_hint="ar")
+    engine.hg.add_claim("الماء", "يدعم", "الصحة", confidence=0.9, evidence={"sentence": "الماء يدعم الصحة", "doc_id": "d1", "source": "test"})
+    engine.hg.add_claim("نقص الماء", "يسبب", "الجفاف", confidence=0.9, evidence={"sentence": "نقص الماء يسبب الجفاف", "doc_id": "d1", "source": "test"})
+    engine.hg.add_claim("الرياضة", "تحسن", "الصحة", confidence=0.9, evidence={"sentence": "الرياضة تحسن الصحة", "doc_id": "d2", "source": "test"})
+
+    art = engine.write_article("الماء", lang="ar", style="formal", max_paragraphs=4)
+    assert art["ok"] is True
+    assert len(art["paragraphs"]) >= 3
+    assert "\n\n" in art["text"]
+    assert "الماء" in art["text"]
+
+    art2 = engine.write_article("الماء", lang="ar", style="egyptian", max_paragraphs=4)
+    assert art2["ok"] is True
+    assert len(art2["paragraphs"]) >= 3
+    assert "الموضوع ده" in art2["text"] or "في الآخر" in art2["text"]
+
+
+def test_nightly_devourer_mock_transport_checkpoint_and_storage_guard(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        params = dict(request.url.params)
+        if "/api/rest_v1/page/summary/" in url:
+            title = url.rsplit("/", 1)[-1].replace("_", " ")
+            return httpx.Response(200, json={"title": title, "extract": f"{title} is important. {title} helps people learn.", "content_urls": {"desktop": {"page": url}}, "lang": "en"})
+        if "/w/api.php" in url:
+            if params.get("prop") == "extracts|info" or params.get("prop") == "extracts":
+                title = params.get("titles", "Topic")
+                return httpx.Response(200, json={"query": {"pages": {"1": {"pageid": 1, "title": title, "extract": f"{title} is important. {title} improves understanding.", "fullurl": f"https://example.test/wiki/{title}"}}}})
+            if params.get("list") == "search":
+                return httpx.Response(200, json={"query": {"search": [{"title": params.get("srsearch", "Topic")}]}})
+            if params.get("prop") == "langlinks":
+                return httpx.Response(200, json={"query": {"pages": {"1": {"langlinks": [{"lang": "ar", "*": "موضوع"}, {"lang": "zh", "*": "主题"}]}}}})
+        return httpx.Response(404, json={"error": "not found"})
+
+    transport = httpx.MockTransport(handler)
+    engine = OmegaEngine(tmp_path / "home")
+    engine.limit_bytes = 1024 * 1024  # 1MB tiny test limit to force guard
+    daemon = NightlyDevourerDaemon(engine, hours=0.0005, checkpoint_mins=0.0001, checkpoint_docs=1,
+                                   max_home_fraction=0.0, transport=transport, wiki_base_url="https://example.test",
+                                   sleep_fn=lambda s: None, max_runs=3)
+    report = daemon.run()
+    assert report["ok"] is True
+    assert report["runs"] >= 1
+    assert report["checkpoint_count"] >= 2
+    assert any("guard" in cp for cp in report["checkpoints"])
+    assert (tmp_path / "home" / "hypergraph.omhg").exists()
+
+
+def test_build_webapp_and_api_projects_and_ast_scan(tmp_path: Path):
+    arch = ProjectArchitect()
+    web = arch.build("webapp", out_dir=tmp_path / "webapp", name="My WebApp", spec={})
+    api = arch.build("api", out_dir=tmp_path / "api", name="My API", spec={})
+    for rep, root in [(web, tmp_path / "webapp"), (api, tmp_path / "api")]:
+        assert rep["ok"] is True
+        assert rep["file_count"] >= 5
+        scan = rep["scan"]
+        assert scan["summary"]["high"] == 0
+        for p in root.rglob("*.py"):
+            ast.parse(p.read_text(encoding="utf-8"))
+    import sys
+    sys.path.insert(0, str(tmp_path / "api"))
+    try:
+        for mod in list(sys.modules):
+            if mod == "backend" or mod.startswith("backend."):
+                del sys.modules[mod]
+        from backend.main import create_app  # type: ignore
+        from fastapi.testclient import TestClient
+        client = TestClient(create_app(db_path=tmp_path / "api" / "app.db"))
+        assert client.get("/api/health").status_code == 200
+    finally:
+        sys.path = [p for p in sys.path if p != str(tmp_path / "api")]
+        for mod in list(sys.modules):
+            if mod == "backend" or mod.startswith("backend."):
+                del sys.modules[mod]

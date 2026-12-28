@@ -55,6 +55,7 @@ from ..skills.registry import SkillRegistry
 from ..swarm.crawler import ArxivSeeder, SwarmDevourer
 from ..swarm.universal_devourer import UniversalDevourer
 from ..language.universal_learner import UniversalLanguageLearner
+from ..language.discourse_engine import DiscourseEngine
 from ..reasoning.project_architect import ProjectArchitect
 from ..utils import (
     dir_size,
@@ -157,6 +158,7 @@ class OmegaEngine:
         # Language layer (phase 2): learns from raw text, aligns across languages.
         self.language = UniversalLanguageLearner(hdc=self.hdc, dim=int(hdc_dim))
         self.language_loaded = False
+        self.discourse = DiscourseEngine(self.language)
         self.architect = ProjectArchitect()
 
         self.meta = _default_meta()
@@ -189,6 +191,7 @@ class OmegaEngine:
                 if loaded is not None:
                     self.language = loaded
                     self.language_loaded = True
+                    self.discourse = DiscourseEngine(self.language)
             except Exception:
                 self.language = UniversalLanguageLearner(hdc=self.hdc, dim=int(self.hdc.dim))
                 self.language_loaded = False
@@ -935,6 +938,24 @@ class OmegaEngine:
         if save:
             report["saved"] = self.save()
         return report
+
+
+    # ------------------------------------------------------------------ discourse / phase 3
+    def observe_style(self, text: str, style: str, lang: str | None = None) -> dict[str, Any]:
+        return self.discourse.observe_style(text, style=style, lang=lang)
+
+    def detect_style(self, text: str, lang: str | None = None) -> dict[str, Any]:
+        return self.discourse.detect_style(text, lang=lang)
+
+    def bridge_dialects(self, src_lang: str, dst_lang: str, *, min_similarity: float = 0.30,
+                        max_pairs: int = 80) -> dict[str, Any]:
+        return self.discourse.bridge_dialects(self.hg, self.hebbian, src_lang=src_lang, dst_lang=dst_lang,
+                                              min_similarity=min_similarity, max_pairs=max_pairs)
+
+    def write_article(self, topic: str, *, lang: str = "ar", style: str = "formal",
+                      max_paragraphs: int = 4, limit_claims: int = 6) -> dict[str, Any]:
+        return self.discourse.write_article(topic, self.hg, lang=lang, style=style,
+                                            max_paragraphs=max_paragraphs, limit_claims=limit_claims)
 
     def bench(self, rows: int = 4096, cols: int = 4096, iterations: int = 50) -> dict[str, Any]:
         kernel_report = self.kernel.benchmark(rows=int(rows), cols=int(cols), iterations=int(iterations))

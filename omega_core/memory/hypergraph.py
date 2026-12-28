@@ -522,6 +522,46 @@ class CausalHypergraph:
         results.sort(key=lambda r: (-r["confidence"], r["depth"]))
         return results
 
+    # ------------------------------------------------------------------ maintenance
+    def prune_low_confidence(self, *, min_confidence: float = 0.35, min_weight: float = 1.0,
+                             keep_kinds: tuple[str, ...] = ("document", "skill", "code_pattern")) -> dict[str, int]:
+        """Prune weak edges/nodes to keep memory bounded (bounded cleanup heuristic)."""
+        removed_edges = 0
+        removed_nodes = 0
+        keep_edges: dict[str, dict[str, Any]] = {}
+        for eid, edge in self.edges.items():
+            conf = float(edge.get("confidence", 0.0))
+            weight = float(edge.get("weight", 0.0))
+            if conf < min_confidence and weight <= min_weight:
+                removed_edges += 1
+                continue
+            keep_edges[eid] = edge
+        if removed_edges:
+            self.edges = keep_edges
+            self._edge_index = {(tuple(e["sources"]), e["relation"], tuple(e["targets"])): eid for eid, e in self.edges.items()}
+
+        referenced: set[str] = set()
+        for edge in self.edges.values():
+            referenced.update(edge.get("sources", []))
+            referenced.update(edge.get("targets", []))
+        keep_nodes: dict[str, dict[str, Any]] = {}
+        for nid, node in self.nodes.items():
+            kind = node.get("kind")
+            if nid in referenced or kind in keep_kinds:
+                keep_nodes[nid] = node
+            else:
+                # keep concept nodes that carry language stats
+                if kind == "concept" and str(node.get("label", "")).startswith("language:"):
+                    keep_nodes[nid] = node
+                else:
+                    removed_nodes += 1
+        if removed_nodes:
+            self.nodes = keep_nodes
+            self._label_index = {(n["kind"], n["label"].lower()): nid for nid, n in self.nodes.items()}
+            self._node_hdc = {nid: v for nid, v in self._node_hdc.items() if nid in self.nodes}
+            self._matrix_dirty = True
+        return {"removed_edges": removed_edges, "removed_nodes": removed_nodes, "edges": len(self.edges), "nodes": len(self.nodes)}
+
     # ------------------------------------------------------------------ stats
     def stats(self) -> dict[str, Any]:
         kinds = Counter(n["kind"] for n in self.nodes.values())

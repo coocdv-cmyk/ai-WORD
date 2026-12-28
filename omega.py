@@ -615,6 +615,34 @@ def cmd_version(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- parser
+
+def cmd_night_devour(args: argparse.Namespace) -> int:
+    engine = OmegaEngine(getattr(args, "home", None))
+    from omega_core.swarm.nightly_devourer import NightlyDevourerDaemon
+    daemon = NightlyDevourerDaemon(engine, hours=args.hours, checkpoint_mins=args.checkpoint_mins,
+                                   wiki_base_url=getattr(args, "wiki_base_url", None))
+    def on_progress(info):
+        if not getattr(args, "json", False):
+            print(f"[night] run={info.get('run')} topic={info.get('topic')} lang={info.get('lang')} docs={info.get('learned_docs')} errors={info.get('errors')}")
+    result = daemon.run(max_hours=args.hours, max_runs=getattr(args, "max_runs", None), on_progress=on_progress)
+    if getattr(args, "json", False):
+        _json_dump(result)
+    else:
+        print(f"night-devour: runs={result.get('runs')} docs={result.get('learned_docs')} checkpoints={result.get('checkpoint_count')} errors={len(result.get('errors',[]))}")
+    return 0
+
+
+def cmd_write_article(args: argparse.Namespace) -> int:
+    engine = OmegaEngine(getattr(args, "home", None))
+    result = engine.write_article(args.topic, lang=args.lang, style=args.style, max_paragraphs=args.max_paragraphs)
+    if not args.no_save:
+        engine.save()
+    if getattr(args, "json", False):
+        _json_dump(result)
+    else:
+        print(result.get("text", ""))
+    return 0
+
 def cmd_learn_lang(args: argparse.Namespace) -> int:
     engine = OmegaEngine(getattr(args, "home", None))
     text = args.text
@@ -823,10 +851,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--spec", default=None, help="JSON spec string or @path.json")
     p_build.add_argument("--no-save", action="store_true", help="Do not persist engine state")
 
+    # night-devour
+    p_night = sub.add_parser("night-devour", parents=[common], help="Run nightly devourer daemon (long-running, checkpointed)")
+    p_night.add_argument("--hours", type=float, default=12.0)
+    p_night.add_argument("--checkpoint-mins", type=float, default=15.0)
+    p_night.add_argument("--max-runs", type=int, default=None)
+    p_night.add_argument("--wiki-base-url", default=None)
+
+    # write-article
+    p_article = sub.add_parser("write-article", parents=[common], help="Write a multi-paragraph article from learned memory")
+    p_article.add_argument("--topic", required=True)
+    p_article.add_argument("--style", default="formal", choices=["formal", "egyptian", "technical"])
+    p_article.add_argument("--lang", default="ar")
+    p_article.add_argument("--max-paragraphs", type=int, default=4)
+    p_article.add_argument("--no-save", action="store_true")
+
     p_learn_lang.set_defaults(func=cmd_learn_lang)
     p_devour_repo.set_defaults(func=cmd_devour_repo)
     p_auto.set_defaults(func=cmd_auto_learn)
     p_build.set_defaults(func=cmd_build_project)
+    p_night.set_defaults(func=cmd_night_devour)
+    p_article.set_defaults(func=cmd_write_article)
 
     p = sub.add_parser("skill", parents=[common], help="list/show/run permanently installed skills")
     skill_sub = p.add_subparsers(dest="skill_action", metavar="<action>", required=True)

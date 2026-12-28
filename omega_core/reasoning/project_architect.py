@@ -169,6 +169,193 @@ def _render_custom_rules(spec: dict[str, Any]) -> str:
     return "CUSTOM_RULES = " + json.dumps(safe, ensure_ascii=False, indent=2) + "\n"
 
 
+
+
+def _api_templates(name: str, spec: dict[str, Any]) -> dict[str, str]:
+    db_py = r'''from __future__ import annotations
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  value TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+def connect(db_path: str | Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    conn.commit()
+
+def create_app_db(db_path: str | Path) -> sqlite3.Connection:
+    conn = connect(db_path)
+    init_db(conn)
+    return conn
+
+def list_items(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    return [dict(r) for r in conn.execute("SELECT id,name,value,created_at FROM items ORDER BY id DESC").fetchall()]
+
+def create_item(conn: sqlite3.Connection, name: str, value: str = "") -> dict[str, Any]:
+    cur = conn.execute("INSERT INTO items(name,value) VALUES (?,?)", (name, value))
+    conn.commit()
+    row = conn.execute("SELECT id,name,value,created_at FROM items WHERE id=?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+def get_item(conn: sqlite3.Connection, item_id: int) -> dict[str, Any] | None:
+    row = conn.execute("SELECT id,name,value,created_at FROM items WHERE id=?", (int(item_id),)).fetchone()
+    return dict(row) if row else None
+'''
+    main_py = r'''from __future__ import annotations
+from pathlib import Path
+from typing import Any
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+from .db import create_app_db, list_items, create_item, get_item
+
+class ItemIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    value: str = ""
+
+def create_app(db_path: str | Path | None = None) -> FastAPI:
+    root = Path(__file__).resolve().parents[1]
+    db_path = Path(db_path) if db_path else root / "app.db"
+    conn = create_app_db(db_path)
+    app = FastAPI(title="Generated API")
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {"ok": True, "service": "api"}
+
+    @app.get("/api/items")
+    def items() -> dict[str, Any]:
+        return {"items": list_items(conn)}
+
+    @app.post("/api/items")
+    def add_item(item: ItemIn) -> dict[str, Any]:
+        return create_item(conn, item.name, item.value)
+
+    @app.get("/api/items/{item_id}")
+    def read_item(item_id: int) -> dict[str, Any]:
+        row = get_item(conn, item_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="not found")
+        return row
+    return app
+
+app = create_app()
+'''
+    test_py = r'''from __future__ import annotations
+from fastapi.testclient import TestClient
+from backend.main import create_app
+
+def test_api_crud(tmp_path):
+    app = create_app(db_path=tmp_path / "app.db")
+    client = TestClient(app)
+    assert client.get("/api/health").status_code == 200
+    r = client.post("/api/items", json={"name":"alpha","value":"1"})
+    assert r.status_code == 200
+    item = r.json()
+    assert item["name"] == "alpha"
+    assert client.get(f"/api/items/{item['id']}").status_code == 200
+    items = client.get("/api/items").json()["items"]
+    assert len(items) == 1
+'''
+    return {
+        "README.md": f"# {name}\n\nGenerated API project (FastAPI + SQLite, bounded static verification).\n\n## Run\npython -m pip install -r requirements.txt\npython -m uvicorn backend.main:app --reload\n\n## Tests\npytest -q\n",
+        "requirements.txt": "fastapi>=0.110\nuvicorn>=0.27\npydantic>=2.0\npytest>=8.0\nhttpx>=0.27\n",
+        "backend/__init__.py": "",
+        "backend/db.py": db_py,
+        "backend/main.py": main_py,
+        "tests/__init__.py": "",
+        "tests/test_api.py": test_py,
+    }
+
+
+def _webapp_templates(name: str, spec: dict[str, Any]) -> dict[str, str]:
+    t = _api_templates(name, spec)
+    t["README.md"] = f"# {name}\n\nGenerated interactive webapp (FastAPI + SQLite + static frontend).\n\n## Run\npython -m pip install -r requirements.txt\npython -m uvicorn backend.main:app --reload\n\nOpen http://127.0.0.1:8000/\n"
+    t["backend/main.py"] = r'''from __future__ import annotations
+from pathlib import Path
+from typing import Any
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from .db import create_app_db, list_items, create_item, get_item
+
+class ItemIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    value: str = ""
+
+def create_app(db_path: str | Path | None = None) -> FastAPI:
+    root = Path(__file__).resolve().parents[1]
+    db_path = Path(db_path) if db_path else root / "app.db"
+    conn = create_app_db(db_path)
+    app = FastAPI(title="Generated WebApp")
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {"ok": True, "service": "webapp"}
+
+    @app.get("/api/items")
+    def items() -> dict[str, Any]:
+        return {"items": list_items(conn)}
+
+    @app.post("/api/items")
+    def add_item(item: ItemIn) -> dict[str, Any]:
+        return create_item(conn, item.name, item.value)
+
+    @app.get("/api/items/{item_id}")
+    def read_item(item_id: int) -> dict[str, Any]:
+        row = get_item(conn, item_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="not found")
+        return row
+
+    frontend = root / "frontend"
+    if frontend.exists():
+        app.mount("/static", StaticFiles(directory=str(frontend)), name="static")
+
+        @app.get("/")
+        def index() -> FileResponse:
+            return FileResponse(str(frontend / "index.html"))
+    return app
+
+app = create_app()
+'''
+    t["frontend/index.html"] = f"""<!doctype html>
+<html lang=\"en\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>
+<title>{name}</title><link rel=\"stylesheet\" href=\"/static/styles.css\"/></head>
+<body><main class=\"wrap\"><h1>{name}</h1><p class=\"muted\">Interactive webapp generated locally.</p>
+<section class=\"card\"><h2>Add item</h2><input id=\"name\" placeholder=\"name\"/><input id=\"value\" placeholder=\"value\"/>
+<button id=\"add\">Add</button></section>
+<section class=\"card\"><h2>Items</h2><pre id=\"out\">Loading...</pre></section></main>
+<script src=\"/static/app.js\"></script></body></html>"""
+    t["frontend/styles.css"] = "body{font-family:system-ui,Segoe UI,Arial,sans-serif;background:#f6f7fb;margin:0}.wrap{max-width:900px;margin:24px auto;padding:0 16px}.card{background:#fff;border:1px solid #ddd;border-radius:10px;padding:16px;margin:16px 0}input{padding:8px;margin-right:8px}button{padding:8px 14px}pre{white-space:pre-wrap}.muted{color:#555}\n"
+    t["frontend/app.js"] = r"""async function refresh(){ const r=await fetch('/api/items'); const d=await r.json(); document.getElementById('out').textContent = JSON.stringify(d,null,2);} 
+document.getElementById('add').addEventListener('click', async ()=>{ const name=document.getElementById('name').value; const value=document.getElementById('value').value; await fetch('/api/items',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,value})}); document.getElementById('name').value=''; document.getElementById('value').value=''; await refresh(); });
+refresh();"""
+    t["tests/test_api.py"] = r'''from __future__ import annotations
+from fastapi.testclient import TestClient
+from backend.main import create_app
+
+def test_webapp_api(tmp_path):
+    app = create_app(db_path=tmp_path / "app.db")
+    client = TestClient(app)
+    assert client.get("/api/health").status_code == 200
+    r = client.post("/api/items", json={"name":"alpha","value":"1"})
+    assert r.status_code == 200
+    assert client.get("/").status_code == 200
+'''
+    return t
 def _finance_audit_templates(name: str, spec: dict[str, Any]) -> dict[str, str]:
     custom_rules = _render_custom_rules(spec)
     readme = (
@@ -623,14 +810,21 @@ class ProjectArchitect:
               name: str | None = None, spec: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = dict(spec or {})
         project_type = (project_type or "finance_audit").strip().lower()
-        name = normalize_ws(name or spec.get("name") or "Finance Audit")
+        name = normalize_ws(name or spec.get("name") or project_type.replace("_", " ").title())
         root = Path(out_dir)
         root.mkdir(parents=True, exist_ok=True)
-        if project_type not in {"finance_audit", "audit", "finance"}:
+        if project_type in {"finance_audit", "audit", "finance"}:
             project_type = "finance_audit"
+            templates = _finance_audit_templates(name, spec)
+        elif project_type in {"api", "fastapi", "service"}:
+            project_type = "api"
+            templates = _api_templates(name, spec)
+        elif project_type in {"webapp", "web", "site"}:
+            project_type = "webapp"
+            templates = _webapp_templates(name, spec)
         else:
             project_type = "finance_audit"
-        templates = _finance_audit_templates(name, spec)
+            templates = _finance_audit_templates(name, spec)
         files = []
         for rel, content in templates.items():
             files.append(_write(root, rel, content))

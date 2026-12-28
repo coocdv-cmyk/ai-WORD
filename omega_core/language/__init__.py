@@ -19,6 +19,7 @@ language from raw text without a dictionary or a hand-written grammar:
    byte-level FractalBitNet provides a bounded tie-breaking score.
 """
 
+from .discourse_engine import DiscourseEngine
 from .universal_learner import (
     EntropySegmenter,
     GrammarModel,
