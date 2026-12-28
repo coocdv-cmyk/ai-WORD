@@ -151,6 +151,58 @@ class DiscourseEngine:
             return {"intro": "Overview:", "add": "Additionally", "cause": "Therefore", "conclude": "Conclusion:"}
         return {"intro": top(lead, "في البداية"), "add": top(lead, "كما"), "cause": "لذلك", "conclude": "في الختام"}
 
+    @staticmethod
+    def _script_profile(text: str) -> dict[str, int]:
+        latin = len(re.findall(r"[A-Za-z]", text or ""))
+        arabic = len(re.findall(r"[\u0600-\u06FF]", text or ""))
+        cjk = len(re.findall(r"[\u4E00-\u9FFF]", text or ""))
+        return {"latin": latin, "arabic": arabic, "cjk": cjk}
+
+    def _language_matches(self, text: str, lang: str) -> bool:
+        t = normalize_space(text)
+        if not t:
+            return False
+        p = self._script_profile(t)
+        total = p["latin"] + p["arabic"] + p["cjk"]
+        if total == 0:
+            return True
+        lang = (lang or "en").lower()
+        if lang.startswith("ar"):
+            # Arabic article: reject if latin dominates or text is mostly foreign script noise
+            return p["arabic"] >= max(2, p["latin"]) and p["cjk"] == 0
+        if lang.startswith("zh"):
+            return p["cjk"] >= max(1, p["latin"], p["arabic"])
+        # default latin languages (en/fr/de/etc.): reject if Arabic/CJK dominates
+        return p["latin"] >= max(2, p["arabic"] + p["cjk"])
+
+    def _filter_text_for_lang(self, text: str, lang: str) -> str:
+        t = normalize_space(text)
+        if not t:
+            return ""
+        lang = (lang or "en").lower()
+        # keep only sentences/chunks that match requested language script
+        parts = re.split(r"(?<=[\.!\?\u061F\u3002])\s+|\n+", t)
+        kept: list[str] = []
+        for part in parts:
+            part = normalize_space(part)
+            if not part:
+                continue
+            if self._language_matches(part, lang):
+                # also strip mixed-script stray tokens
+                if lang.startswith("en") or lang.startswith("fr") or lang.startswith("de") or lang.startswith("es"):
+                    part = re.sub(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u4E00-\u9FFF]+", " ", part)
+                elif lang.startswith("ar"):
+                    # remove latin runs that look like foreign injected words (keep digits/symbols)
+                    part = re.sub(r"[A-Za-z]{2,}", " ", part)
+                elif lang.startswith("zh"):
+                    part = re.sub(r"[\u0600-\u06FF]+", " ", part)
+                    part = re.sub(r"[A-Za-z]{3,}", " ", part)
+                part = normalize_space(part)
+                if part:
+                    kept.append(part)
+        out = " ".join(kept).strip()
+        return out
+
     def write_article(self, topic: str, hg: Any, *, lang: str = "ar", style: str = "formal",
                       max_paragraphs: int = 4, limit_claims: int = 6) -> dict[str, Any]:
         topic = normalize_space(topic)
@@ -180,11 +232,15 @@ class DiscourseEngine:
 
         connectors = self._pick_connectors(lang, style)
         paragraphs: list[str] = []
-        intro_bits = [f"{connectors['intro']} {topic}."]
+        intro_topic = self._filter_text_for_lang(topic, lang) or topic
+        intro_bits = [f"{connectors['intro']} {intro_topic}."]
         if uniq_claims:
             c0 = uniq_claims[0]
             composed = self.learner.compose(c0.get("subject", ""), c0.get("relation", ""), c0.get("object", ""), lang=lang)
-            intro_bits.append(composed.get("text") if composed and composed.get("text") else (c0.get("sentence") or c0.get("statement") or ""))
+            raw = composed.get("text") if composed and composed.get("text") else (c0.get("sentence") or c0.get("statement") or "")
+            line = self._filter_text_for_lang(raw, lang)
+            if line:
+                intro_bits.append(line)
         paragraphs.append(" ".join([b for b in intro_bits if b]).strip())
 
         body_claims = uniq_claims[1:1 + max(1, max_paragraphs - 2)]
@@ -192,23 +248,41 @@ class DiscourseEngine:
             sent = c.get("sentence") or c.get("statement") or ""
             composed = self.learner.compose(c.get("subject", ""), c.get("relation", ""), c.get("object", ""), lang=lang)
             line = composed.get("text") if composed and composed.get("text") else sent
-            para = f"{connectors['add']}، {line}" if lang.startswith("ar") else f"{connectors['add']}, {line}"
+            line = self._filter_text_for_lang(line, lang)
+            if not line:
+                continue
+            para = f"{connectors['add']}? {line}" if lang.startswith("ar") else f"{connectors['add']}, {line}"
             if i - 1 < len(chains):
                 ch = chains[i - 1]
                 para2 = f"{connectors['cause']} {ch.get('subject', '')} {ch.get('relation', '')} {ch.get('object', '')}".strip()
-                para = para + " " + para2 + "."
+                para2 = self._filter_text_for_lang(para2, lang)
+                if para2:
+                    para = para + " " + para2 + "."
             paragraphs.append(para.strip())
 
-        # conclusion must match requested language
-        is_ar = lang.startswith("ar") or bool(re.search(r"[\u0600-\u06FF]", topic))
+        # conclusion must match requested language 100%
+        is_ar = lang.startswith("ar")
+        is_zh = lang.startswith("zh")
+        safe_topic = self._filter_text_for_lang(topic, lang) or (topic if not (is_ar or is_zh) else "")
+        if not safe_topic:
+            # fallback: keep topic only if script matches, else generic label
+            if is_ar and self._language_matches(topic, "ar"):
+                safe_topic = topic
+            elif is_zh and self._language_matches(topic, "zh"):
+                safe_topic = topic
+            elif (not is_ar and not is_zh) and self._language_matches(topic, lang):
+                safe_topic = topic
+            else:
+                safe_topic = "??? ???????" if is_ar else ("????" if is_zh else "This topic")
         if style == "egyptian" and is_ar:
-            conclusion = f"{connectors['conclude']} ??????? ?? ????? ?????? ???? ???? ?? ?? ?????."
+            conclusion = f"{connectors['conclude']} ??????? ?? ??? ????? ???? ?????? ??? ???? ???? ????."
         elif is_ar:
-            conclusion = f"{connectors['conclude']}? {topic} ????? ???? ????? ??????? ??? ???? ?? ?????? ????????."
-        elif lang.startswith("zh"):
-            conclusion = f"{connectors['conclude']} {topic} ???????????"
+            conclusion = f"{connectors['conclude']}? {safe_topic} ????? ????? ??????? ????? ???? ??? ??????? ????????? ???????? ??."
+        elif is_zh:
+            conclusion = f"{connectors['conclude']} {safe_topic} ????????????"
         else:
-            conclusion = f"{connectors['conclude']} {topic} is linked to multiple learned factors."
+            conclusion = f"{connectors['conclude']} {safe_topic} is linked to multiple learned factors."
+        conclusion = self._filter_text_for_lang(conclusion, lang) or conclusion
         paragraphs.append(conclusion)
 
         # clean broken/truncated sentence fragments
@@ -218,10 +292,16 @@ class DiscourseEngine:
             if not para:
                 continue
             para = re.sub(r"[\s,;:\-]+$", "", para).strip()
-            if para and para[-1] not in ".!???":
-                if len(para.split()) >= 3:
-                    para = para + "."
-            cleaned.append(para)
+            if para and para[-1] not in ".!??":
+                if len(para.split()) >= 3 or lang.startswith("zh"):
+                    para = para + ("?" if lang.startswith("zh") else ".")
+            # final language purity guard
+            para = self._filter_text_for_lang(para, lang) or para
+            if para and self._language_matches(para, lang):
+                cleaned.append(para)
+        # ensure at least intro+conclusion
+        if not cleaned:
+            cleaned = [conclusion]
         paragraphs = cleaned
         text = "\n\n".join([p for p in paragraphs if p])
         return {

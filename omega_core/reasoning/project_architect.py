@@ -1052,6 +1052,493 @@ def test_api_audit_and_summary(tmp_path):
     }
 
 
+def _slug(name: str, default: str = "item") -> str:
+    s = re.sub(r"[^a-zA-Z0-9_]+", "_", (name or "").strip().lower()).strip("_")
+    if not s:
+        s = default
+    if s[0].isdigit():
+        s = "_" + s
+    return s[:40]
+
+
+def _singular(name: str) -> str:
+    n = _slug(name, "item")
+    if n.endswith("ies") and len(n) > 3:
+        return n[:-3] + "y"
+    if n.endswith("s") and not n.endswith("ss") and len(n) > 3:
+        return n[:-1]
+    return n
+
+
+def _title(name: str) -> str:
+    return _slug(name, "item").replace("_", " ").title()
+
+
+def _extract_custom_spec(prompt: str) -> dict[str, Any]:
+    """Bounded heuristic extraction of entities/fields from a free-form prompt."""
+    text = normalize_ws(prompt or "")
+    low = text.lower()
+
+    domain_entities: list[dict[str, Any]] = []
+    def add_entity(name: str, fields: list[dict[str, str]]):
+        domain_entities.append({"name": _slug(name), "singular": _singular(name), "title": _title(name), "fields": fields})
+
+    if any(k in low for k in ["todo", "task", "project"]):
+        add_entity("projects", [
+            {"name": "name", "type": "str", "required": "True"},
+            {"name": "description", "type": "text", "required": "False"},
+            {"name": "status", "type": "str", "required": "False"},
+        ])
+        add_entity("tasks", [
+            {"name": "project_id", "type": "int", "required": "False"},
+            {"name": "title", "type": "str", "required": "True"},
+            {"name": "status", "type": "str", "required": "False"},
+            {"name": "priority", "type": "str", "required": "False"},
+        ])
+    if any(k in low for k in ["blog", "post", "article", "comment"]):
+        add_entity("posts", [
+            {"name": "title", "type": "str", "required": "True"},
+            {"name": "content", "type": "text", "required": "False"},
+            {"name": "author", "type": "str", "required": "False"},
+        ])
+        add_entity("comments", [
+            {"name": "post_id", "type": "int", "required": "False"},
+            {"name": "author", "type": "str", "required": "False"},
+            {"name": "body", "type": "text", "required": "True"},
+        ])
+    if any(k in low for k in ["shop", "store", "product", "order", "cart", "ecommerce", "e-commerce"]):
+        add_entity("products", [
+            {"name": "name", "type": "str", "required": "True"},
+            {"name": "price", "type": "float", "required": "True"},
+            {"name": "stock", "type": "int", "required": "False"},
+            {"name": "description", "type": "text", "required": "False"},
+        ])
+        add_entity("orders", [
+            {"name": "customer_name", "type": "str", "required": "True"},
+            {"name": "product_id", "type": "int", "required": "False"},
+            {"name": "quantity", "type": "int", "required": "True"},
+            {"name": "status", "type": "str", "required": "False"},
+        ])
+    if any(k in low for k in ["book", "library"]):
+        add_entity("books", [
+            {"name": "title", "type": "str", "required": "True"},
+            {"name": "author", "type": "str", "required": "False"},
+            {"name": "year", "type": "int", "required": "False"},
+            {"name": "status", "type": "str", "required": "False"},
+        ])
+    if any(k in low for k in ["student", "course", "school"]):
+        add_entity("students", [
+            {"name": "name", "type": "str", "required": "True"},
+            {"name": "email", "type": "str", "required": "False"},
+        ])
+        add_entity("courses", [
+            {"name": "title", "type": "str", "required": "True"},
+            {"name": "teacher", "type": "str", "required": "False"},
+        ])
+    if any(k in low for k in ["inventory", "warehouse", "stock"]):
+        add_entity("inventory_items", [
+            {"name": "name", "type": "str", "required": "True"},
+            {"name": "sku", "type": "str", "required": "False"},
+            {"name": "quantity", "type": "int", "required": "True"},
+            {"name": "location", "type": "str", "required": "False"},
+        ])
+    if any(k in low for k in ["note", "notes"]):
+        add_entity("notes", [
+            {"name": "title", "type": "str", "required": "True"},
+            {"name": "body", "type": "text", "required": "False"},
+        ])
+    if any(k in low for k in ["expense", "budget", "finance", "transaction"]):
+        add_entity("transactions", [
+            {"name": "description", "type": "str", "required": "True"},
+            {"name": "amount", "type": "float", "required": "True"},
+            {"name": "category", "type": "str", "required": "False"},
+        ])
+
+    stop = {"the","and","app","application","system","platform","with","api","web","status","priority","name","description","title","id","email","password","date","time"}
+    m = re.search(r"(?:for|manage|managing|track|tracking)\s+([a-zA-Z ,/]+)", text, re.IGNORECASE)
+    if m:
+        parts = re.split(r"[,/]| and | with ", m.group(1))
+        for part in parts:
+            nm = _slug(part)
+            if len(nm) < 3 or nm in stop:
+                continue
+            # skip if it looks like a field name, not entity
+            if nm in {"status","priority","category","type","level"}:
+                continue
+            if any(e["name"] == nm for e in domain_entities):
+                continue
+            add_entity(nm, [
+                {"name": "name", "type": "str", "required": "True"},
+                {"name": "description", "type": "text", "required": "False"},
+                {"name": "status", "type": "str", "required": "False"},
+            ])
+
+    uniq = []
+    seen = set()
+    for e in domain_entities:
+        if e["name"] in seen:
+            continue
+        seen.add(e["name"])
+        uniq.append(e)
+    if not uniq:
+        uniq = [{"name": "items", "singular": "item", "title": "Items", "fields": [
+            {"name": "name", "type": "str", "required": "True"},
+            {"name": "description", "type": "text", "required": "False"},
+            {"name": "status", "type": "str", "required": "False"},
+        ]}]
+    return {"prompt": text, "entities": uniq[:6]}
+
+
+def _py_type(field_type: str) -> str:
+    return {"str": "str", "text": "str", "int": "int", "float": "float", "bool": "bool"}.get(field_type, "str")
+
+
+def _custom_templates(name: str, spec: dict[str, Any]) -> dict[str, str]:
+    prompt = str(spec.get("prompt") or name or "Custom app")
+    parsed = spec.get("custom_spec") or _extract_custom_spec(prompt)
+    entities = parsed.get("entities") or []
+    if not entities:
+        entities = _extract_custom_spec(prompt)["entities"]
+    app_title = normalize_ws(name or "Omega Custom App")
+
+    model_lines = [
+        "from __future__ import annotations",
+        "",
+        "from sqlalchemy import Column, Integer, String, Float, Text",
+        "from sqlalchemy.orm import declarative_base",
+        "",
+        "Base = declarative_base()",
+        "",
+    ]
+    for ent in entities:
+        cls = "".join(p.capitalize() for p in _slug(ent["name"]).split("_"))
+        model_lines.append(f"class {cls}(Base):")
+        model_lines.append(f"    __tablename__ = '{_slug(ent['name'])}'")
+        model_lines.append("    id = Column(Integer, primary_key=True, autoincrement=True)")
+        for f in ent.get("fields", []):
+            fname = _slug(f["name"], "field")
+            if fname == "id":
+                continue
+            col = {"str": "String", "text": "Text", "int": "Integer", "float": "Float", "bool": "Integer"}.get(f.get("type","str"), "String")
+            model_lines.append(f"    {fname} = Column({col}, nullable={not (str(f.get('required')) == 'True')})")
+        model_lines.append("")
+
+    schema_lines = [
+        "from __future__ import annotations",
+        "",
+        "from typing import Optional",
+        "from pydantic import BaseModel",
+        "",
+    ]
+    for ent in entities:
+        cls = "".join(p.capitalize() for p in _slug(ent["name"]).split("_"))
+        schema_lines.append(f"class {cls}In(BaseModel):")
+        for f in ent.get("fields", []):
+            fname = _slug(f["name"], "field")
+            if fname == "id":
+                continue
+            py = _py_type(str(f.get("type", "str")))
+            req = str(f.get("required")) == "True"
+            if req:
+                schema_lines.append(f"    {fname}: {py}")
+            else:
+                default = "''" if py == "str" else ("0" if py in {"int", "float"} else "False")
+                schema_lines.append(f"    {fname}: Optional[{py}] = {default}")
+        schema_lines.append("")
+        schema_lines.append(f"class {cls}Out({cls}In):")
+        schema_lines.append("    id: int")
+        schema_lines.append("")
+        schema_lines.append("    class Config:")
+        schema_lines.append("        from_attributes = True")
+        schema_lines.append("")
+
+    crud_lines = [
+        "from __future__ import annotations",
+        "",
+        "from fastapi import APIRouter, Depends, HTTPException",
+        "from sqlalchemy.orm import Session",
+        "",
+        "from .db import get_db",
+        "from . import models, schemas",
+        "",
+        "router = APIRouter()",
+        "",
+        "@router.get('/api/health')",
+        "def health() -> dict:",
+        "    return {'ok': True, 'service': 'omega-custom-app'}",
+        "",
+    ]
+    for ent in entities:
+        name_slug = _slug(ent["name"])
+        sing = _singular(name_slug)
+        cls = "".join(p.capitalize() for p in name_slug.split("_"))
+        crud_lines += [
+            f"@router.get('/api/{name_slug}')",
+            f"def list_{name_slug}(db: Session = Depends(get_db)):",
+            f"    rows = db.query(models.{cls}).order_by(models.{cls}.id.desc()).limit(500).all()",
+            "    return rows",
+            "",
+            f"@router.post('/api/{name_slug}')",
+            f"def create_{sing}(payload: schemas.{cls}In, db: Session = Depends(get_db)):",
+            f"    row = models.{cls}(**payload.model_dump())",
+            "    db.add(row)",
+            "    db.commit()",
+            "    db.refresh(row)",
+            "    return row",
+            "",
+            f"@router.get('/api/{name_slug}" + "/{item_id}')",
+            f"def get_{sing}(item_id: int, db: Session = Depends(get_db)):",
+            f"    row = db.query(models.{cls}).filter(models.{cls}.id == item_id).first()",
+            "    if not row:",
+            "        raise HTTPException(status_code=404, detail='not found')",
+            "    return row",
+            "",
+            f"@router.put('/api/{name_slug}" + "/{item_id}')",
+            f"def update_{sing}(item_id: int, payload: schemas.{cls}In, db: Session = Depends(get_db)):",
+            f"    row = db.query(models.{cls}).filter(models.{cls}.id == item_id).first()",
+            "    if not row:",
+            "        raise HTTPException(status_code=404, detail='not found')",
+            "    for k, v in payload.model_dump().items():",
+            "        setattr(row, k, v)",
+            "    db.commit()",
+            "    db.refresh(row)",
+            "    return row",
+            "",
+            f"@router.delete('/api/{name_slug}" + "/{item_id}')",
+            f"def delete_{sing}(item_id: int, db: Session = Depends(get_db)):",
+            f"    row = db.query(models.{cls}).filter(models.{cls}.id == item_id).first()",
+            "    if not row:",
+            "        raise HTTPException(status_code=404, detail='not found')",
+            "    db.delete(row)",
+            "    db.commit()",
+            "    return {'ok': True, 'id': item_id}",
+            "",
+        ]
+
+    app_py = f"""from __future__ import annotations
+
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+
+from .db import Base, engine
+from .routes import router
+
+app = FastAPI(title={app_title!r})
+Base.metadata.create_all(bind=engine)
+app.include_router(router)
+app.mount(\"/static\", StaticFiles(directory=\"frontend\"), name=\"static\")
+
+
+@app.get(\"/\", response_class=HTMLResponse)
+def index() -> str:
+    return open(\"frontend/index.html\", \"r\", encoding=\"utf-8\").read()
+"""
+
+    db_py = """from __future__ import annotations
+
+import os
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+DB_URL = os.getenv(\"APP_DB_URL\", \"sqlite:///./app.db\")
+connect_args = {\"check_same_thread\": False} if DB_URL.startswith(\"sqlite\") else {}
+engine = create_engine(DB_URL, connect_args=connect_args)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+from .models import Base  # noqa: E402
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+"""
+
+    nav = "".join([f"<button class='tab' data-entity='{_slug(e['name'])}'>{_title(e['name'])}</button>" for e in entities])
+    sections = []
+    for ent in entities:
+        slug = _slug(ent["name"])
+        title = _title(ent["name"])
+        inputs = []
+        for f in ent.get("fields", []):
+            fname = _slug(f["name"], "field")
+            if fname == "id":
+                continue
+            ftype = "number" if f.get("type") in {"int", "float"} else "text"
+            inputs.append(f"<label>{fname}<input name='{fname}' type='{ftype}' /></label>")
+        form = "".join(inputs)
+        sections.append(f"""
+<section class=\"panel entity-panel\" id=\"panel-{slug}\">
+  <h2>{title}</h2>
+  <form id=\"form-{slug}\" class=\"grid2\">{form}<button type=\"submit\">Save {title}</button></form>
+  <div class=\"table-wrap\"><table id=\"table-{slug}\"><thead></thead><tbody></tbody></table></div>
+</section>""")
+
+    index_html = f"""<!doctype html>
+<html lang=\"en\">
+<head>
+  <meta charset=\"utf-8\" />
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+  <title>{app_title}</title>
+  <link rel=\"stylesheet\" href=\"/static/styles.css\" />
+</head>
+<body>
+  <header class=\"hero\">
+    <div>
+      <p class=\"eyebrow\">Omega Compositional Builder</p>
+      <h1>{app_title}</h1>
+      <p class=\"muted\">Generated from prompt: {prompt[:180]}</p>
+    </div>
+    <div id=\"health\" class=\"badge\">checking...</div>
+  </header>
+  <main class=\"container\">
+    <nav class=\"tabs\">{nav}</nav>
+    {''.join(sections)}
+  </main>
+  <script>window.__ENTITIES__ = {json.dumps([{"name": _slug(e['name']), "fields": [_slug(f['name']) for f in e.get('fields',[]) if _slug(f['name'])!='id']} for e in entities], ensure_ascii=False)};</script>
+  <script src=\"/static/app.js\"></script>
+</body>
+</html>
+"""
+
+    app_js = r"""async function api(path, opts={}) {
+  const r = await fetch(path, {headers: {'Content-Type':'application/json'}, ...opts});
+  if (!r.ok) throw new Error(await r.text());
+  const ct = r.headers.get('content-type') || '';
+  return ct.includes('application/json') ? r.json() : r.text();
+}
+function clear(node){ while(node.firstChild) node.removeChild(node.firstChild); }
+function cell(text){ const td=document.createElement('td'); td.textContent = String(text ?? ''); return td; }
+async function refreshEntity(name) {
+  const rows = await api(`/api/${name}`);
+  const table = document.getElementById(`table-${name}`);
+  const thead = table.querySelector('thead');
+  const tbody = table.querySelector('tbody');
+  clear(thead); clear(tbody);
+  const cols = rows.length ? Object.keys(rows[0]) : ['id'];
+  const hr = document.createElement('tr');
+  cols.concat(['actions']).forEach(c => { const th=document.createElement('th'); th.textContent=c; hr.appendChild(th); });
+  thead.appendChild(hr);
+  rows.forEach(row => {
+    const tr = document.createElement('tr');
+    cols.forEach(c => tr.appendChild(cell(row[c])));
+    const td = document.createElement('td');
+    const btn = document.createElement('button');
+    btn.textContent = 'Delete';
+    btn.addEventListener('click', async () => { await api(`/api/${name}/${row.id}`, {method:'DELETE'}); refreshEntity(name); });
+    td.appendChild(btn); tr.appendChild(td); tbody.appendChild(tr);
+  });
+}
+function setupEntity(name) {
+  const form = document.getElementById(`form-${name}`);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(form).entries());
+    for (const k of Object.keys(data)) { if (data[k] !== '' && !Number.isNaN(Number(data[k])) && /^-?\d+(\.\d+)?$/.test(data[k])) data[k] = Number(data[k]); }
+    await api(`/api/${name}`, {method:'POST', body: JSON.stringify(data)});
+    form.reset();
+    refreshEntity(name);
+  });
+}
+async function boot(){
+  try { const h = await api('/api/health'); document.getElementById('health').textContent = h.ok ? 'healthy' : 'error'; } catch(e) { document.getElementById('health').textContent = 'offline'; }
+  const entities = (window.__ENTITIES__ || []).map(e => e.name);
+  document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
+    document.querySelectorAll('.entity-panel').forEach(p=>p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById(`panel-${btn.dataset.entity}`).classList.add('active');
+  }));
+  entities.forEach((name, idx) => { setupEntity(name); refreshEntity(name); if (idx===0) { const t=document.querySelector(`.tab[data-entity="${name}"]`); const p=document.getElementById(`panel-${name}`); if(t) t.classList.add('active'); if(p) p.classList.add('active'); } });
+}
+boot();
+"""
+
+    styles_css = r"""*{box-sizing:border-box}body{margin:0;font-family:Inter,Segoe UI,Arial,sans-serif;background:#0b1020;color:#eef2ff}
+.hero{display:flex;justify-content:space-between;gap:16px;padding:28px 24px;background:linear-gradient(135deg,#18244a,#0f766e)}
+.eyebrow{letter-spacing:.12em;text-transform:uppercase;font-size:12px;opacity:.8;margin:0 0 8px}
+h1{margin:0 0 8px;font-size:32px}.muted{opacity:.85;margin:0}
+.badge{align-self:flex-start;background:#111827;border:1px solid #334155;padding:8px 12px;border-radius:999px}
+.container{padding:20px;max-width:1200px;margin:0 auto}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+.tab{background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:10px 14px;border-radius:10px;cursor:pointer}
+.tab.active{background:#0f766e}
+.panel{display:none;background:#111827;border:1px solid #243042;border-radius:16px;padding:18px;box-shadow:0 10px 30px rgba(0,0,0,.2)}
+.panel.active{display:block}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:16px 0}
+label{display:flex;flex-direction:column;gap:6px;font-size:14px;color:#cbd5e1}
+input{background:#0b1220;color:#e5e7eb;border:1px solid #334155;border-radius:10px;padding:10px 12px}
+button{background:#14b8a6;color:#042f2e;border:none;padding:10px 14px;border-radius:10px;font-weight:700;cursor:pointer}
+.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse}th,td{padding:10px;border-bottom:1px solid #243042;text-align:left;font-size:14px}
+@media (max-width:700px){.hero{flex-direction:column}h1{font-size:26px}}
+"""
+
+    requirements = """fastapi>=0.110
+uvicorn>=0.27
+sqlalchemy>=2.0
+pydantic>=2.0
+pytest>=7.0
+httpx>=0.26
+"""
+
+    readme = f"""# {app_title}
+
+Generated locally by Omega-Singularity Core (compositional custom builder).
+
+## Prompt
+{prompt}
+
+## Run
+```bash
+python -m venv .venv
+.venv\\Scripts\\activate
+pip install -r requirements.txt
+uvicorn backend.app:app --reload
+```
+
+## Endpoints
+- GET /api/health
+""" + "".join([f"- CRUD /api/{_slug(e['name'])}\n" for e in entities]) + """
+## Notes
+- Bounded static generation (no external LLM). Review before production use.
+"""
+
+    test_py = """from fastapi.testclient import TestClient
+from backend.app import app
+
+
+def test_health():
+    client = TestClient(app)
+    r = client.get('/api/health')
+    assert r.status_code == 200
+    assert r.json()['ok'] is True
+
+
+def test_index():
+    client = TestClient(app)
+    r = client.get('/')
+    assert r.status_code == 200
+"""
+
+    return {
+        "README.md": readme,
+        "requirements.txt": requirements,
+        "backend/__init__.py": "",
+        "backend/db.py": db_py,
+        "backend/models.py": "\n".join(model_lines) + "\n",
+        "backend/schemas.py": "\n".join(schema_lines) + "\n",
+        "backend/routes.py": "\n".join(crud_lines) + "\n",
+        "backend/app.py": app_py,
+        "frontend/index.html": index_html,
+        "frontend/styles.css": styles_css,
+        "frontend/app.js": app_js,
+        "tests/test_api.py": test_py,
+    }
+
+
 class ProjectArchitect:
     """Generate a small multi-file project and run bounded static checks."""
 
@@ -1066,12 +1553,14 @@ class ProjectArchitect:
         for bp in blueprints[:5]:
             if not isinstance(bp, dict):
                 continue
-            design = bp.get("design") or {}
-            for c in (design.get("colors") or [])[:8]:
+            design = bp.get("design") or bp.get("data") or bp
+            if not isinstance(design, dict):
+                design = {}
+            for c in (design.get("colors") or bp.get("colors") or [])[:8]:
                 css_tokens.append(str(c))
-            for f in (design.get("fonts") or [])[:4]:
+            for f in (design.get("fonts") or bp.get("fonts") or [])[:4]:
                 css_tokens.append(f"font:{f}")
-            for snip in (bp.get("code_snippets") or [])[:2]:
+            for snip in (bp.get("code_snippets") or design.get("code_snippets") or [])[:2]:
                 if isinstance(snip, str) and len(snip) < 2000:
                     js_snippets.append(snip)
         # apply to frontend css/js when present
@@ -1087,11 +1576,18 @@ class ProjectArchitect:
     def build(self, project_type: str = "finance_audit", out_dir: str | Path = ".",
               *, name: str | None = None, spec: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = dict(spec or {})
+        prompt = str(spec.get("prompt") or "").strip()
         project_type = (project_type or "finance_audit").strip().lower()
-        name = normalize_ws(name or spec.get("name") or project_type.replace("_", " ").title())
+        name = normalize_ws(name or spec.get("name") or (project_type.replace("_", " ").title() if not prompt else "Custom App"))
         root = Path(out_dir)
         root.mkdir(parents=True, exist_ok=True)
-        if project_type in {"finance_audit", "audit", "finance"}:
+        if prompt or project_type in {"custom", "prompt", "from_prompt"}:
+            project_type = "custom"
+            custom_spec = spec.get("custom_spec") or _extract_custom_spec(prompt or name)
+            spec["custom_spec"] = custom_spec
+            templates = _custom_templates(name, spec)
+            endpoints = ["/api/health"] + [f"/api/{_slug(e['name'])}" for e in (custom_spec.get("entities") or [])]
+        elif project_type in {"finance_audit", "audit", "finance"}:
             project_type = "finance_audit"
             templates = _finance_audit_templates(name, spec)
             endpoints = ["/api/health", "/api/rules", "/api/transactions", "/api/audit", "/api/findings", "/api/summary"]

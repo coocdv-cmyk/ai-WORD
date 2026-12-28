@@ -661,6 +661,17 @@ def cmd_write_article(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_deep_ask(args: argparse.Namespace) -> int:
+    engine = OmegaEngine(getattr(args, "home", None))
+    result = engine.deep_ask(args.question, save=not args.no_save)
+    if getattr(args, "json", False):
+        _json_dump(result)
+    else:
+        syn = result.get("synthesis", {})
+        print(syn.get("answer") or "")
+    return 0
+
+
 def cmd_dissect_site(args: argparse.Namespace) -> int:
     engine = OmegaEngine(getattr(args, "home", None))
     result = engine.dissect_site(args.url, learn=not args.no_learn, install_skills=not args.no_install_skills, max_assets=args.max_assets)
@@ -735,14 +746,18 @@ def cmd_build_project(args: argparse.Namespace) -> int:
             spec = json.loads(Path(s[1:]).read_text(encoding="utf-8"))
         else:
             spec = json.loads(s)
+    prompt = getattr(args, "prompt", None)
     # per spec: no --home => use ProjectArchitect directly without creating omega_data
     home = getattr(args, "home", None)
     if not home:
         from omega_core.reasoning.project_architect import ProjectArchitect
-        result = ProjectArchitect().build(args.project_type, out_dir=args.out_dir, name=args.name, spec=spec)
+        spec2 = dict(spec or {})
+        if prompt:
+            spec2["prompt"] = prompt
+        result = ProjectArchitect().build(args.project_type, out_dir=args.out_dir, name=args.name, spec=spec2)
     else:
         engine = OmegaEngine(getattr(args, "home", None))
-        result = engine.build_project(args.project_type, out_dir=args.out_dir, name=args.name, spec=spec, save=not args.no_save)
+        result = engine.build_project(args.project_type, out_dir=args.out_dir, name=args.name, spec=spec, save=not args.no_save, prompt=prompt)
     if getattr(args, "json", False):
         _json_dump(result)
     else:
@@ -886,6 +901,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--out", dest="out_dir", required=True, help="Output directory")
     p_build.add_argument("--name", default=None, help="Project name")
     p_build.add_argument("--spec", default=None, help="JSON spec string or @path.json")
+    p_build.add_argument("--prompt", default=None, help="Free-form project description for compositional custom build")
     p_build.add_argument("--no-save", action="store_true", help="Do not persist engine state")
 
     # night-devour
@@ -902,6 +918,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_article.add_argument("--lang", default="ar")
     p_article.add_argument("--max-paragraphs", type=int, default=4)
     p_article.add_argument("--no-save", action="store_true")
+
+    # deep-ask
+    p_deep = sub.add_parser("deep-ask", parents=[common], help="System-2 deep reasoning (decompose/evidence/critic/synthesize)")
+    p_deep.add_argument("question")
+    p_deep.add_argument("--no-save", action="store_true", help="Do not persist engine state")
 
     # dissect-site
     p_dissect = sub.add_parser("dissect-site", parents=[common], help="Dissect a website into design/code/API/knowledge layers")
@@ -922,6 +943,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.set_defaults(func=cmd_build_project)
     p_night.set_defaults(func=cmd_night_devour)
     p_article.set_defaults(func=cmd_write_article)
+    p_deep.set_defaults(func=cmd_deep_ask)
     p_dissect.set_defaults(func=cmd_dissect_site)
     p_ui.set_defaults(func=cmd_ui)
 

@@ -1103,6 +1103,13 @@ class OmegaEngine:
         except Exception as exc:
             report["compact"] = {"ok": False, "error": str(exc)}
 
+        # 6) inductive rule mining (Horn rules) from causal hypergraph
+        try:
+            mined = self.logic.mine_from_hypergraph(self.hg, min_support=2, max_rules=30)
+            report["logic_mining"] = {"ok": True, "mined_rules": mined.get("mined_rules", 0), "derived_facts": mined.get("derived_facts", 0), "total_rules": mined.get("total_rules", len(self.logic.rules))}
+        except Exception as exc:
+            report["logic_mining"] = {"ok": False, "error": str(exc)}
+
         # self-verification (bounded)
         try:
             st = self.status()
@@ -1177,9 +1184,12 @@ class OmegaEngine:
         return blueprints[: max(0, int(limit))]
 
     def build_project(self, project_type: str = "finance_audit", out_dir: str | Path | None = None, *,
-                      name: str | None = None, spec: dict[str, Any] | None = None, save: bool = False) -> dict[str, Any]:
+                      name: str | None = None, spec: dict[str, Any] | None = None, save: bool = False,
+                      prompt: str | None = None) -> dict[str, Any]:
         target = Path(out_dir) if out_dir else (self.home / "projects" / (project_type or "project"))
         spec2 = dict(spec or {})
+        if prompt:
+            spec2["prompt"] = str(prompt)
         if "blueprints" not in spec2:
             spec2["blueprints"] = self._latest_blueprints(limit=3)
         report = self.architect.build(project_type=project_type, out_dir=target, name=name, spec=spec2)
@@ -1205,6 +1215,16 @@ class OmegaEngine:
                       max_paragraphs: int = 4, limit_claims: int = 6) -> dict[str, Any]:
         return self.discourse.write_article(topic, self.hg, lang=lang, style=style,
                                             max_paragraphs=max_paragraphs, limit_claims=limit_claims)
+
+    def deep_ask(self, question: str, *, save: bool = False) -> dict[str, Any]:
+        """System-2 deep reasoning: decompose, evidence, 3 paths, critic, synthesis."""
+        from ..reasoning.deep_thinker import System2Thinker
+        thinker = System2Thinker(self.hg, self.logic, math_solver=MathSolver(), hebbian=self.hebbian)
+        result = thinker.think(question)
+        self.meta["counters"]["deep_ask_calls"] = int(self.meta["counters"].get("deep_ask_calls", 0)) + 1
+        if save:
+            result["saved"] = self.save()
+        return result
 
     def bench(self, rows: int = 4096, cols: int = 4096, iterations: int = 50) -> dict[str, Any]:
         kernel_report = self.kernel.benchmark(rows=int(rows), cols=int(cols), iterations=int(iterations))
