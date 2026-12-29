@@ -7,8 +7,43 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ..memory.text import normalize_space, tokenize
+from ..memory.text import normalize_space, relation_display, tokenize
 from .math_solver import MathSolver
+
+_INVALID_PARTS = {"none", "null", "undefined", "nil", "nan"}
+
+
+def _valid_part(value: Any, min_chars: int = 3) -> bool:
+    if value is None:
+        return False
+    text = normalize_space(str(value))
+    if not text or text.lower() in _INVALID_PARTS:
+        return False
+    if len(text) < min_chars:
+        return False
+    return any(ch.isalnum() for ch in text)
+
+
+def _claim_statement(claim: dict[str, Any]) -> str:
+    subject = claim.get("subject")
+    relation = claim.get("relation")
+    obj = claim.get("object")
+    if not (_valid_part(subject) and _valid_part(relation) and _valid_part(obj)):
+        return ""
+    if normalize_space(str(subject)).lower() == normalize_space(str(obj)).lower():
+        return ""
+    return f"{normalize_space(str(subject))} {relation_display(str(relation).strip().lower().replace(' ', '_'))} {normalize_space(str(obj))}"
+
+
+def _safe_text(value: Any) -> str:
+    if value is None:
+        return ""
+    text = normalize_space(str(value))
+    if not text or text.lower() in _INVALID_PARTS:
+        return ""
+    if re.search(r"\b(?:none|null|undefined)\b", text, flags=re.IGNORECASE):
+        return ""
+    return text
 
 
 def _uniq(items: list[str], limit: int) -> list[str]:
@@ -67,17 +102,18 @@ class System2Thinker:
                     continue
                 seen.add(k)
                 claims.append(c)
+        claims = [c for c in claims if isinstance(c, dict) and _claim_statement(c)]
         evidence["claims"] = claims[:limit]
 
         subjects: list[str] = []
         for c in claims[:3]:
             subj = c.get("subject")
-            if subj:
-                subjects.append(str(subj))
+            if _valid_part(subj):
+                subjects.append(normalize_space(str(subj)))
         for s in _uniq(subjects, 2):
             try:
                 chains = self.hg.causal_closure(s, max_depth=3, min_confidence=0.0, causal_only=True)[:4]
-                evidence["causal"].extend(chains)
+                evidence["causal"].extend(ch for ch in chains if isinstance(ch, dict))
             except Exception:
                 pass
 
@@ -86,7 +122,9 @@ class System2Thinker:
         for node in list(getattr(self.hg, "nodes", {}).values())[-1500:]:
             if node.get("kind") not in {"concept", "entity", "math_concept"}:
                 continue
-            label = str(node.get("label") or "")
+            label = normalize_space(str(node.get("label") or ""))
+            if not _valid_part(label):
+                continue
             lt = set(tokenize(label)[:8])
             if toks and (toks & lt):
                 concept_hits.append({"label": label, "kind": node.get("kind"), "overlap": len(toks & lt)})
@@ -109,13 +147,40 @@ class System2Thinker:
             pass
         return evidence
 
+    @staticmethod
+    def _causal_chain_point(ch: dict[str, Any]) -> str:
+        """Format a causal chain into a valid triple point (never 'None ... None')."""
+        subject = normalize_space(str(ch.get("subject") or ""))
+        relation = normalize_space(str(ch.get("relation") or ""))
+        obj = normalize_space(str(ch.get("object") or ""))
+        path = ch.get("path") if isinstance(ch.get("path"), list) else []
+        if (not _valid_part(subject) or not _valid_part(relation) or not _valid_part(obj)) and len(path) >= 3:
+            subject = normalize_space(str(path[0] or ""))
+            obj = normalize_space(str(path[-1] or ""))
+            if not relation:
+                relation = normalize_space(str(ch.get("relation") or ""))
+        conf = float(ch.get("confidence", 0.0) or 0.0)
+        if not (_valid_part(subject) and _valid_part(relation) and _valid_part(obj)):
+            label = normalize_space(str(ch.get("label") or ""))
+            if _valid_part(label):
+                return f"{label} (causal link, conf={conf:.2f})"
+            return ""
+        if subject.lower() == obj.lower():
+            return ""
+        relation_text = relation_display(relation.strip().lower().replace(" ", "_"))
+        return f"{subject} {relation_text} {obj} (conf={conf:.2f})"
+
     def _path_empirical(self, question: str, ev: dict[str, Any]) -> dict[str, Any]:
         claims = ev.get("claims") or []
         points: list[str] = []
         for c in claims[:4]:
-            stmt = c.get("sentence") or c.get("statement") or ""
-            if stmt:
-                points.append(str(stmt))
+            if not isinstance(c, dict):
+                continue
+            stmt = _claim_statement(c)
+            if not stmt:
+                stmt = _safe_text(c.get("sentence") or c.get("statement") or "")
+            if stmt and stmt not in points:
+                points.append(stmt)
         if not points:
             points = [f"No direct learned claims were found for '{question}'."]
         conf = min(0.9, 0.35 + 0.1 * len(points))
@@ -125,10 +190,18 @@ class System2Thinker:
         chains = ev.get("causal") or []
         points: list[str] = []
         for ch in chains[:4]:
-            points.append(f"{ch.get('subject')} {ch.get('relation')} {ch.get('object')} (conf={float(ch.get('confidence',0.0)):.2f})")
+            if not isinstance(ch, dict):
+                continue
+            point = self._causal_chain_point(ch)
+            if point and point not in points:
+                points.append(point)
         if not points:
             for c in (ev.get("claims") or [])[:2]:
-                points.append(f"{c.get('subject')} {c.get('relation')} {c.get('object')}")
+                if not isinstance(c, dict):
+                    continue
+                stmt = _claim_statement(c)
+                if stmt and stmt not in points:
+                    points.append(stmt)
         if not points:
             points = [f"Causal evidence is limited for '{question}'."]
         conf = min(0.88, 0.3 + 0.12 * len(points))
@@ -140,15 +213,26 @@ class System2Thinker:
         logic = ev.get("logic") or {}
         math = ev.get("math") or {}
         if logic.get("proved"):
-            points.append(f"Logic proof supports: {logic.get('goal')} (confidence={float(logic.get('confidence',0.0)):.2f})")
+            goal = _safe_text(logic.get("goal")) or "goal"
+            points.append(f"Logic proof supports: {goal} (confidence={float(logic.get('confidence',0.0)):.2f})")
             for step in (logic.get("proof") or [])[:3]:
-                points.append(f"Proof step: {step}")
+                text = _safe_text(step)
+                if text:
+                    points.append(f"Proof step: {text}")
         else:
             points.append("No formal logical proof was found in the current knowledge base.")
         if math:
-            points.append(f"Math solver: {math.get('expr')} = {math.get('exact')} ({math.get('kind')})")
-        if ev.get("concepts"):
-            points.append("Relevant concepts: " + ", ".join(c["label"] for c in ev["concepts"][:5]))
+            expr = _safe_text(math.get("expr")) or "expression"
+            exact = _safe_text(math.get("exact")) or "result"
+            kind = _safe_text(math.get("kind")) or "math"
+            points.append(f"Math solver: {expr} = {exact} ({kind})")
+        concept_labels = [
+            normalize_space(str(c.get("label") or ""))
+            for c in (ev.get("concepts") or [])[:5]
+            if isinstance(c, dict) and _valid_part(c.get("label"))
+        ]
+        if concept_labels:
+            points.append("Relevant concepts: " + ", ".join(concept_labels))
         conf = 0.25 + (0.25 if logic.get("proved") else 0.0) + (0.2 if math else 0.0)
         return {"name": "formal", "confidence": round(min(0.92, conf), 3), "points": points, "conclusion": points[0]}
 
@@ -192,8 +276,9 @@ class System2Thinker:
         support: list[str] = []
         for p in ranked[:2]:
             for pt in p.get("points", [])[:2]:
-                if pt not in support:
-                    support.append(pt)
+                clean = _safe_text(pt)
+                if clean and clean not in support:
+                    support.append(clean)
         contradictions = critique.get("contradictions") or []
         caveats: list[str] = []
         for c in contradictions[:3]:
@@ -204,10 +289,11 @@ class System2Thinker:
         if not caveats:
             caveats.append("No direct contradiction detected by bounded critic.")
 
+        conclusion_text = _safe_text(best.get("conclusion")) or "Insufficient evidence."
         answer_lines = [
             f"Question: {question}",
             f"Best path: {best.get('name')} (confidence={float(best.get('confidence',0.0)):.2f})",
-            "Conclusion: " + str(best.get("conclusion") or "Insufficient evidence."),
+            "Conclusion: " + conclusion_text,
         ]
         if support:
             answer_lines.append("Evidence:")
@@ -219,7 +305,7 @@ class System2Thinker:
         return {
             "best_path": best.get("name"),
             "confidence": float(best.get("confidence", 0.0)),
-            "conclusion": str(best.get("conclusion") or ""),
+            "conclusion": conclusion_text,
             "support": support[:6],
             "caveats": caveats[:4],
             "answer": "\n".join(answer_lines),

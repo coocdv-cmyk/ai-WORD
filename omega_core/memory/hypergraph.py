@@ -31,6 +31,19 @@ from .text import (
 
 MAGIC = b"OMHG1"
 _NON_WORD_RE = re.compile(r"[^\w\u0600-\u06FF]+", re.UNICODE)
+_INVALID_LABELS = {"none", "null", "undefined", "nil", "nan"}
+
+
+def _valid_triple_part(value: Any, min_chars: int = 3) -> bool:
+    """True when a claim subject/relation/object is meaningful and displayable."""
+    if value is None:
+        return False
+    text = normalize_space(str(value)).strip()
+    if not text or text.lower() in _INVALID_LABELS:
+        return False
+    if len(text) < min_chars:
+        return False
+    return any(ch.isalnum() for ch in text)
 
 
 def _stem(token: str) -> str:
@@ -67,10 +80,44 @@ class CausalHypergraph:
 
     # ------------------------------------------------------------------ nodes
     @staticmethod
-    def _norm_label(label: str) -> str:
+    def _norm_label(label: Any) -> str:
+        if label is None:
+            return ""
         label = normalize_space(str(label))
         label = label.strip(" \t\r\n.,;:!?؟۔\"'«»“”()[]{}")
         return label
+
+    @staticmethod
+    def _valid_node_label(node: dict[str, Any]) -> bool:
+        label = CausalHypergraph._norm_label(node.get("label"))
+        if not label:
+            return False
+        # Document titles such as "Null" or "C" are part of the stored corpus
+        # and must never be dropped (they count toward the document total).
+        if node.get("kind") == "document":
+            return True
+        return _valid_triple_part(label)
+
+    def _claim_parts(self, edge: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str, str, str] | None:
+        """Return validated (source_node, target_node, subject, relation, object)."""
+        sources = edge.get("sources") or []
+        targets = edge.get("targets") or []
+        if not sources or not targets:
+            return None
+        s_node = self.nodes.get(sources[0])
+        t_node = self.nodes.get(targets[0])
+        if not s_node or not t_node:
+            return None
+        if s_node.get("kind") != "concept" or t_node.get("kind") != "concept":
+            return None
+        subj = self._norm_label(s_node.get("label"))
+        obj = self._norm_label(t_node.get("label"))
+        rel = str(edge.get("relation") or "").strip().lower().replace(" ", "_")
+        if not (_valid_triple_part(subj) and _valid_triple_part(rel) and _valid_triple_part(obj)):
+            return None
+        if subj.lower() == obj.lower():
+            return None
+        return s_node, t_node, subj, rel, obj
 
     @staticmethod
     def _node_id(kind: str, label: str) -> str:
@@ -232,13 +279,15 @@ class CausalHypergraph:
         self._edge_index[(sources, relation, targets)] = eid
         return eid
 
-    def add_claim(self, subject: str, relation: str, obj: str, confidence: float = 0.75,
+    def add_claim(self, subject: Any, relation: Any, obj: Any, confidence: float = 0.75,
                   evidence: dict[str, Any] | None = None, merge: bool = True) -> str | None:
         subject = self._norm_label(subject)
         obj = self._norm_label(obj)
-        if not subject or not obj or subject.lower() == obj.lower():
+        relation = self._norm_label(relation).lower().replace(" ", "_")
+        if not (_valid_triple_part(subject) and _valid_triple_part(relation) and _valid_triple_part(obj)):
             return None
-        relation = (relation or "").strip().lower().replace(" ", "_")
+        if subject.lower() == obj.lower():
+            return None
         s_id = self.ensure_concept(subject)
         o_id = self.ensure_concept(obj)
         return self.add_hyperedge([s_id], relation, [o_id], weight=1.0, confidence=confidence,
@@ -274,9 +323,17 @@ class CausalHypergraph:
 
     def search_hdc(self, query: str, limit: int = 8, kinds: tuple[str, ...] | None = None,
                    min_similarity: float = -1.0) -> list[tuple[dict[str, Any], float]]:
-        ids, matrix = self._get_matrix()
+        kinds_set = set(kinds) if kinds is not None else None
+        ids = [
+            nid for nid, node in self.nodes.items()
+            if (kinds_set is None or node.get("kind") in kinds_set)
+            and self._valid_node_label(node)
+        ]
         if not ids:
             return []
+        # Build the projection matrix only over the requested kinds so searching
+        # concepts/skills never pays to re-encode tens of thousands of documents.
+        matrix = np.stack([self._node_hdc_vector(self.nodes[nid]) for nid in ids], axis=0)
         qv = self.hdc.encode_text(query)
         q = np.broadcast_to(qv, matrix.shape)
         if hasattr(np, "bitwise_count"):
@@ -295,6 +352,8 @@ class CausalHypergraph:
             node = self.nodes[ids[int(idx)]]
             if kinds and node["kind"] not in kinds:
                 continue
+            if not self._valid_node_label(node):
+                continue
             sim = float(sims[int(idx)])
             if sim < min_similarity:
                 break
@@ -309,6 +368,8 @@ class CausalHypergraph:
         scored: list[tuple[float, dict[str, Any]]] = []
         for node in self.nodes.values():
             if kinds and node["kind"] not in kinds:
+                continue
+            if not self._valid_node_label(node):
                 continue
             label = node["label"]
             label_low = label.lower()
@@ -398,14 +459,10 @@ class CausalHypergraph:
         query_low = normalize_space(query).lower()
         results: list[tuple[float, dict[str, Any]]] = []
         for edge in self.edges.values():
-            s_id = edge["sources"][0]
-            t_id = edge["targets"][0]
-            s_node = self.nodes.get(s_id)
-            t_node = self.nodes.get(t_id)
-            if not s_node or not t_node or s_node["kind"] != "concept" or t_node["kind"] != "concept":
+            parts = self._claim_parts(edge)
+            if parts is None:
                 continue
-            subj, obj = s_node["label"], t_node["label"]
-            rel = edge["relation"]
+            _, _, subj, rel, obj = parts
             label_text = f"{subj} {relation_display(rel)} {obj}"
             label_stems = _stems(label_text)
             overlap = q_stems & label_stems
@@ -470,18 +527,30 @@ class CausalHypergraph:
             return []
         adjacency: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         for edge in self.edges.values():
-            if edge["relation"] == "contains" or edge["relation"] == "is_a" or edge["relation"] == "part_of":
+            relation = str(edge.get("relation") or "")
+            if not relation:
+                continue
+            if relation == "contains" or relation == "is_a" or relation == "part_of":
                 if causal_only:
                     continue
-            if causal_only and not is_causal_relation(edge["relation"]):
+            if causal_only and not is_causal_relation(relation):
                 continue
-            for s in edge["sources"]:
-                for t in edge["targets"]:
+            src_nodes = [self.nodes.get(s) for s in (edge.get("sources") or [])]
+            tgt_nodes = [self.nodes.get(t) for t in (edge.get("targets") or [])]
+            if not src_nodes or not tgt_nodes or any(n is None for n in src_nodes) or any(n is None for n in tgt_nodes):
+                continue
+            all_nodes = [n for n in (*src_nodes, *tgt_nodes) if n is not None]
+            if not all(self._valid_node_label(n) for n in all_nodes):
+                continue
+            if all(n.get("kind") == "concept" for n in all_nodes) and self._claim_parts(edge) is None:
+                continue
+            for s in edge.get("sources") or []:
+                for t in edge.get("targets") or []:
                     adjacency.setdefault(s, []).append((t, edge))
         # Head-noun aliases: nodes with extra modifiers inherit outgoing edges of their prefix concept.
         alias_adjacency: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         for nid, node in self.nodes.items():
-            if node["kind"] != "concept":
+            if node["kind"] != "concept" or not self._valid_node_label(node):
                 continue
             words = node["label"].lower().split()
             if len(words) < 2:
@@ -505,8 +574,10 @@ class CausalHypergraph:
                 new_conf = conf * float(edge.get("confidence", 0.7)) * discount
                 if new_conf < min_confidence:
                     continue
+                node = self.nodes.get(nxt)
+                if node is None or not self._valid_node_label(node):
+                    continue
                 visited.add(nxt)
-                node = self.nodes[nxt]
                 new_path = path + [f"--{edge['relation']}-->", node["label"]]
                 results.append({
                     "node_id": nxt,
@@ -562,10 +633,86 @@ class CausalHypergraph:
             self._matrix_dirty = True
         return {"removed_edges": removed_edges, "removed_nodes": removed_nodes, "edges": len(self.edges), "nodes": len(self.nodes)}
 
+    def sanitize(self) -> dict[str, int]:
+        """Drop empty/invalid nodes and invalid or dangling edges.
+
+        Document nodes are preserved (including unusual titles such as ``Null``)
+        so the learned corpus count remains stable; their labels are normalised
+        to a non-empty title instead of being removed.
+        """
+        removed_nodes = 0
+        keep_nodes: dict[str, dict[str, Any]] = {}
+        for nid, node in self.nodes.items():
+            if not isinstance(node, dict):
+                removed_nodes += 1
+                continue
+            node.setdefault("id", nid)
+            node.setdefault("kind", "concept")
+            node.setdefault("data", {})
+            label = self._norm_label(node.get("label"))
+            if node.get("kind") == "document":
+                if not label:
+                    data = node.get("data") or {}
+                    label = self._norm_label(data.get("title")) or "Untitled"
+                node["label"] = label
+                keep_nodes[nid] = node
+                continue
+            if not label or not _valid_triple_part(label):
+                removed_nodes += 1
+                continue
+            node["label"] = label
+            keep_nodes[nid] = node
+        self.nodes = keep_nodes
+        self._label_index = {
+            (str(n.get("kind", "concept")), str(n.get("label", "")).lower()): nid
+            for nid, n in self.nodes.items()
+        }
+
+        removed_edges = 0
+        keep_edges: dict[str, dict[str, Any]] = {}
+        for eid, edge in self.edges.items():
+            if not isinstance(edge, dict):
+                removed_edges += 1
+                continue
+            sources = list(edge.get("sources") or [])
+            targets = list(edge.get("targets") or [])
+            relation = edge.get("relation")
+            if (not sources or not targets or relation is None
+                    or not str(relation).strip()
+                    or any(s not in self.nodes for s in sources)
+                    or any(t not in self.nodes for t in targets)):
+                removed_edges += 1
+                continue
+            endpoint_nodes = [self.nodes[s] for s in sources] + [self.nodes[t] for t in targets]
+            if not all(self._valid_node_label(n) for n in endpoint_nodes):
+                removed_edges += 1
+                continue
+            if all(n.get("kind") == "concept" for n in endpoint_nodes):
+                # Concept-to-concept edges are claims and must carry a valid triple.
+                if self._claim_parts(edge) is None:
+                    removed_edges += 1
+                    continue
+            edge["sources"] = sources
+            edge["targets"] = targets
+            keep_edges[eid] = edge
+        self.edges = keep_edges
+        self._edge_index = {
+            (tuple(e["sources"]), str(e["relation"]), tuple(e["targets"])): eid
+            for eid, e in self.edges.items()
+        }
+        self._node_hdc = {nid: v for nid, v in self._node_hdc.items() if nid in self.nodes}
+        self._matrix_dirty = True
+        return {
+            "removed_nodes": removed_nodes,
+            "removed_edges": removed_edges,
+            "nodes": len(self.nodes),
+            "edges": len(self.edges),
+        }
+
     # ------------------------------------------------------------------ stats
     def stats(self) -> dict[str, Any]:
         kinds = Counter(n["kind"] for n in self.nodes.values())
-        relations = Counter(e["relation"] for e in self.edges.values())
+        relations = Counter(e.get("relation", "") for e in self.edges.values())
         docs = [n for n in self.nodes.values() if n["kind"] == "document"]
         languages: Counter[str] = Counter()
         for node in self.nodes.values():
@@ -578,9 +725,7 @@ class CausalHypergraph:
             "node_kinds": dict(kinds.most_common()),
             "relations": dict(relations.most_common(12)),
             "languages": dict(languages.most_common()),
-            "claims": sum(1 for e in self.edges.values()
-                          if self.nodes.get(e["sources"][0], {}).get("kind") == "concept"
-                          and self.nodes.get(e["targets"][0], {}).get("kind") == "concept"),
+            "claims": sum(1 for e in self.edges.values() if self._claim_parts(e) is not None),
         }
 
     # ------------------------------------------------------------------ io
@@ -616,6 +761,7 @@ class CausalHypergraph:
             eid = edge["id"]
             self.edges[eid] = edge
             self._edge_index[(tuple(edge["sources"]), edge["relation"], tuple(edge["targets"]))] = eid
+        self.sanitize()
 
     def save(self, path: str | Path, level: int = 10) -> int:
         blob = self.dumps(level=level)

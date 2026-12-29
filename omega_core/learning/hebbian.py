@@ -134,6 +134,102 @@ class HebbianMemory:
             self.weights *= np.float32(1.0 - self.decay)
         self._since_decay = 0
 
+    def homeostasis(self, target_density: float = 0.5,
+                    prune_quantile: float | None = None,
+                    weak_threshold: float | None = None,
+                    max_abs: float = 1.0) -> dict[str, Any]:
+        """Normalise and sparsify the association matrix.
+
+        Keeps the strongest symmetric associations up to ``target_density``,
+        drops very weak weights, preserves symmetry and rescales if the peak
+        magnitude exceeds ``max_abs``.  This prevents Hebbian saturation where
+        almost every pair of slots carries a non-zero weight.
+        """
+        n = self.dim
+        total = n * n
+        w = np.asarray(self.weights, dtype=np.float32)
+        if not np.isfinite(w).all():
+            w = np.nan_to_num(w, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        # Enforce symmetry: the Hebbian matrix is an undirected association map.
+        w = ((w + w.T) * np.float32(0.5)).astype(np.float32)
+
+        before_nz = int(np.count_nonzero(w))
+        before_density = before_nz / float(total) if total else 0.0
+        before_max = float(np.max(np.abs(w))) if w.size else 0.0
+
+        target = float(target_density)
+        if prune_quantile is not None:
+            q = float(prune_quantile)
+            if q > 1.0:
+                q = q / 100.0
+            q = min(1.0, max(0.0, q))
+            target = min(target, max(0.0, 1.0 - q))
+        target = min(1.0, max(0.0, target))
+
+        if weak_threshold is None:
+            weak_cut = max(1e-6, before_max * 1e-4) if before_max > 0 else 0.0
+        else:
+            weak_cut = max(0.0, float(weak_threshold))
+        if weak_cut > 0:
+            w = np.where(np.abs(w) >= weak_cut, w, 0.0).astype(np.float32)
+
+        threshold = weak_cut
+        if target < 1.0:
+            iu = np.triu_indices(n)
+            vals = np.abs(w[iu])
+            nz = np.flatnonzero(vals > 0)
+            max_full = int(np.floor(target * total + 1e-9))
+            if nz.size == 0 or max_full <= 0:
+                w = np.zeros((n, n), dtype=np.float32)
+                threshold = float(np.max(vals)) if vals.size else 0.0
+            else:
+                order = nz[np.argsort(-vals[nz], kind="stable")]
+                is_diag = (iu[0][order] == iu[1][order])
+                costs = np.where(is_diag, 1, 2)
+                cumulative = np.cumsum(costs)
+                keep_count = int(np.searchsorted(cumulative, max_full, side="right"))
+                keep_mask = np.zeros(vals.size, dtype=bool)
+                if keep_count > 0:
+                    keep_idx = order[:keep_count]
+                    keep_mask[keep_idx] = True
+                    threshold = float(vals[keep_idx[-1]])
+                else:
+                    threshold = float(vals[order[0]])
+                rows = iu[0][keep_mask]
+                cols = iu[1][keep_mask]
+                new_w = np.zeros((n, n), dtype=np.float32)
+                new_w[rows, cols] = w[rows, cols]
+                w = (np.triu(new_w) + np.triu(new_w, 1).T).astype(np.float32)
+
+        scale = 1.0
+        peak = float(np.max(np.abs(w))) if w.size else 0.0
+        if max_abs is not None and float(max_abs) > 0 and peak > float(max_abs):
+            scale = float(max_abs) / peak
+            w = (w * np.float32(scale)).astype(np.float32)
+            peak = float(max_abs)
+        self.weights = w
+        after_nz = int(np.count_nonzero(self.weights))
+        after_density = after_nz / float(total) if total else 0.0
+        pruned = max(0, before_nz - after_nz)
+        return {
+            "ok": True,
+            "before_density": before_density,
+            "after_density": after_density,
+            "density_before": before_density,
+            "density_after": after_density,
+            "before_nonzero": before_nz,
+            "after_nonzero": after_nz,
+            "pruned": pruned,
+            "pruned_weights": pruned,
+            "pruned_count": pruned,
+            "threshold": float(threshold),
+            "weak_threshold": float(weak_cut),
+            "scale": float(scale),
+            "before_max_abs": before_max,
+            "after_max_abs": peak,
+            "dim": n,
+        }
+
     # ------------------------------------------------------------------ recall
     def recall(self, seed: str | Iterable[str], topn: int = 8, threshold: float = 0.02) -> list[dict[str, Any]]:
         raw_tokens = tokenize(seed) if isinstance(seed, str) else list(seed)

@@ -8,6 +8,7 @@ Usage examples::
     python omega.py ask "What does heat increase?"
     python omega.py math "solve x^2 - 5*x + 6 = 0"
     python omega.py invent --example sum_even_squares
+    python omega.py harvest-skills
     python omega.py skill list
     python omega.py skill run factorial 5
     python omega.py train --steps 260
@@ -404,6 +405,47 @@ def cmd_invent(args: argparse.Namespace) -> int:
     for note in res.get("notes") or []:
         print(f"note: {note}")
     return 0 if res["status"] == "success" else 1
+
+
+def cmd_harvest_skills(args: argparse.Namespace) -> int:
+    engine = OmegaEngine(getattr(args, "home", None))
+    report = engine.harvest_skills(
+        limit=args.limit, timeout=args.timeout, max_probes=args.max_probes,
+        save=not getattr(args, "no_save", False),
+    )
+    if getattr(args, "json", False):
+        _json_dump(report)
+        return 0
+    extracted = report.get("extracted") or {}
+    print(
+        f"harvest-skills: ok={report.get('ok')} installed={report.get('count', 0)} "
+        f"available={report.get('available_count', 0)} attempted={report.get('attempted_count', 0)} "
+        f"failed={len(report.get('failed') or [])} "
+        f"skipped_existing={len(report.get('skipped_existing') or [])} "
+        f"elapsed={report.get('elapsed_s')}s"
+    )
+    print(
+        f"extracted: functions={len(extracted.get('functions') or [])} "
+        f"algorithms={len(extracted.get('algorithms') or [])} "
+        f"code_patterns={extracted.get('code_patterns', 0)} "
+        f"documents_scanned={extracted.get('documents_scanned', 0)}"
+    )
+    if report.get("installed"):
+        print("installed: " + ", ".join(report["installed"]))
+    if report.get("skipped_existing"):
+        print("already installed: " + ", ".join(report["skipped_existing"]))
+    for fail in (report.get("failed") or [])[:10]:
+        print(f"  ! {fail.get('name')}: {fail.get('status')}")
+    hb = report.get("homeostasis") or {}
+    if hb.get("ok"):
+        print(
+            f"hebbian homeostasis: density {float(hb.get('density_before', 0.0)):.4f} -> "
+            f"{float(hb.get('density_after', 0.0)):.4f} pruned={hb.get('pruned', 0)}"
+        )
+    if report.get("saved"):
+        saved = report["saved"]
+        print(f"saved: {human_bytes(saved['total_bytes'])} total ({human_bytes(saved['limit_bytes'])} limit)")
+    return 0
 
 
 def cmd_skill(args: argparse.Namespace) -> int:
@@ -868,6 +910,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-register", action="store_true", help="verify but do not install a skill")
     p.add_argument("--no-save", action="store_true", help="do not persist after a successful invention")
     p.set_defaults(func=cmd_invent)
+
+    p = sub.add_parser("harvest-skills", parents=[common],
+                       help="harvest software functions/algorithms and synthesize verified skills")
+    p.add_argument("--limit", type=int, default=12, help="max new skills to synthesize and install")
+    p.add_argument("--max-probes", type=int, default=6, help="max adversarial probes per candidate")
+    p.add_argument("--timeout", type=float, default=3.0, help="per-sandbox-run timeout in seconds")
+    p.add_argument("--no-save", action="store_true", help="do not persist engine state")
+    p.set_defaults(func=cmd_harvest_skills)
 
     # learn-lang
     p_learn_lang = sub.add_parser("learn-lang", parents=[common], help="Learn a language from raw text/file (no hardcoded grammar)")

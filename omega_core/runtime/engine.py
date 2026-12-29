@@ -222,6 +222,10 @@ class OmegaEngine:
                                                     source=str(rule.get("source", "given")))
                             except ValueError:
                                 pass
+                # Repair legacy stores on load: drop truncated facts and collapse
+                # duplicate rules by canonical form.
+                self.logic.clean_facts()
+                self.logic.deduplicate_rules()
                 self.loaded["logic"] = True
         meta = load_json(self.meta_path, None)
         if isinstance(meta, dict):
@@ -233,6 +237,8 @@ class OmegaEngine:
             self.loaded["meta"] = True
 
     def _logic_payload(self) -> dict[str, Any]:
+        self.logic.clean_facts()
+        self.logic.deduplicate_rules()
         facts = []
         for fact in self.logic.facts.values():
             if fact.get("proof") is None:  # persist asserted facts only; derived facts are recomputed
@@ -784,6 +790,19 @@ class OmegaEngine:
             result["saved"] = self.save()
         return result
 
+    def harvest_skills(self, *, limit: int = 12, timeout: float = 3.0,
+                       max_probes: int = 6, save: bool = True) -> dict[str, Any]:
+        """Extract stored software knowledge, synthesize/verify skills and run homeostasis."""
+        from ..reasoning.skill_harvester import harvest_skills as _harvest
+
+        report = _harvest(self, limit=limit, timeout=timeout, max_probes=max_probes)
+        counters = self.meta.setdefault("counters", {})
+        counters["harvest_calls"] = int(counters.get("harvest_calls", 0)) + 1
+        counters["skills_harvested"] = int(counters.get("skills_harvested", 0)) + int(report.get("count", 0))
+        if save:
+            report["saved"] = self.save()
+        return report
+
     def run_skill(self, name: str, args: list[Any] | None = None) -> dict[str, Any]:
         result = self.skills.run(name, list(args or []))
         if result.get("ok"):
@@ -1039,48 +1058,31 @@ class OmegaEngine:
                 dissected.append({"ok": False, "url": u, "error": str(exc)})
         report["ingest"]["dissected"] = [{"url": d.get("url"), "ok": d.get("ok"), "claims": ((d.get("layers") or {}).get("knowledge") or {}).get("claims") if isinstance(d, dict) else None} for d in dissected]
 
-        # 3) autonomous skill synthesis from stored code_pattern nodes
-        synthesized = []
-        from ..reasoning.sandbox import Sandbox
-        sb = Sandbox()
-        for node in list(self.hg.nodes.values()):
-            if node.get("kind") != "code_pattern":
-                continue
-            data = node.get("data") or {}
-            if data.get("language") != "python":
-                continue
-            code = data.get("code") or ""
-            name = data.get("name") or "skill"
-            if not code or "def " not in code:
-                continue
-            ok, payload = sb.run_function(code, name, ())
-            if ok:
-                try:
-                    rec = self.skills.install(name, code, metadata={"source": "evolution_synthesis"})
-                    synthesized.append(rec.get("name"))
-                except Exception:
-                    pass
-            if len(synthesized) >= 10:
-                break
-        # autonomous invention attempt (bounded)
-        try:
-            inv = self.fp.invent({
-                "name": "safe_percent",
-                "description": "Compute percentage safely",
-                "examples": [{"args": [1, 4], "output": 25.0}, {"args": [1, 0], "output": 0.0}],
-            }, register=True, timeout=2.0, allow_side_effects=False)
-            if isinstance(inv, dict) and inv.get("ok") and inv.get("name"):
-                synthesized.append(inv.get("name"))
-        except Exception:
-            pass
-        # Hebbian reinforcement on recent learned concepts
+        # 3) Hebbian reinforcement on recent learned concepts, then mass skill harvesting.
         try:
             recent = [n.get("label","") for n in list(self.hg.nodes.values())[-30:] if n.get("kind") in ("concept","entity") and n.get("label")]
             if recent:
                 self.hebbian.observe(" ".join(recent[:20]))
         except Exception:
             pass
-        report["skills"] = {"synthesized": synthesized, "count": len(synthesized)}
+        try:
+            harvested = self.harvest_skills(limit=10, timeout=2.0, max_probes=4, save=False)
+            synthesized = list(harvested.get("installed") or [])
+            report["skills"] = {
+                "ok": bool(harvested.get("ok")),
+                "synthesized": synthesized,
+                "installed": synthesized,
+                "count": len(synthesized),
+                "available": harvested.get("available_skills") or [],
+                "available_count": int(harvested.get("available_count", 0)),
+                "failed": harvested.get("failed") or [],
+                "extracted": harvested.get("extracted") or {},
+                "homeostasis": harvested.get("homeostasis") or {},
+                "harvest": harvested,
+            }
+        except Exception as exc:
+            report["skills"] = {"ok": False, "synthesized": [], "count": 0,
+                                "error": f"{type(exc).__name__}: {exc}"}
 
         # 4) incremental BitNet training
         if int(train_steps) > 0:
@@ -1096,10 +1098,20 @@ class OmegaEngine:
             except Exception as exc:
                 report["train"] = {"ok": False, "error": str(exc)}
 
-        # 5) holographic compaction / prune
+        # 5) holographic compaction / prune + Hebbian homeostasis
         try:
             pruned = self.hg.prune_low_confidence(min_confidence=0.25, min_weight=1.0)
-            report["compact"] = {"ok": True, "pruned": pruned, "nodes": len(self.hg.nodes), "edges": len(self.hg.edges)}
+            try:
+                hebbian_homeostasis = self.hebbian.homeostasis()
+            except Exception as hb_exc:
+                hebbian_homeostasis = {"ok": False, "error": f"{type(hb_exc).__name__}: {hb_exc}"}
+            report["compact"] = {
+                "ok": True,
+                "pruned": pruned,
+                "nodes": len(self.hg.nodes),
+                "edges": len(self.hg.edges),
+                "hebbian_homeostasis": hebbian_homeostasis,
+            }
         except Exception as exc:
             report["compact"] = {"ok": False, "error": str(exc)}
 

@@ -15,6 +15,53 @@ def _key(prop: str) -> str:
     return _norm(prop).lower()
 
 
+_LEADING_CONJUNCTIONS = {
+    "and", "or", "but", "nor", "so", "yet", "because", "although", "though",
+    "while", "whereas", "however", "therefore", "thus", "hence", "also", "plus",
+    "then", "if", "when",
+}
+_TRAILING_INCOMPLETE = {
+    # articles / determiners
+    "a", "an", "the", "this", "that", "these", "those",
+    # prepositions
+    "in", "on", "at", "by", "for", "with", "from", "to", "of", "into", "onto",
+    "over", "under", "about", "against", "between", "through", "during", "before",
+    "after", "above", "below", "across", "among", "around", "behind", "beyond",
+    "near", "off", "out", "per", "since", "until", "up", "down", "via", "within",
+    "without", "upon", "toward", "towards", "amid", "despite", "except", "inside",
+    "outside", "throughout", "underneath", "versus", "as", "than",
+    # conjunctions / relative pronouns / auxiliaries left dangling
+    "and", "or", "but", "because", "which", "who", "whom", "whose", "where", "when",
+    "is", "are", "was", "were", "be", "been", "being", "has", "have", "had",
+    "will", "would", "can", "could", "should", "may", "might", "must", "do",
+    "does", "did",
+}
+
+
+def is_incomplete_fact(prop: str) -> bool:
+    """Detect truncated/ungrammatical facts such as 'and requires the'."""
+    text = _norm(prop)
+    if not text:
+        return True
+    tokens = [
+        re.sub(r"^[^\w]+|[^\w]+$", "", tok, flags=re.UNICODE).lower()
+        for tok in text.split()
+    ]
+    tokens = [t for t in tokens if t]
+    if not tokens:
+        return True
+    if tokens[0] in _LEADING_CONJUNCTIONS:
+        return True
+    if len(tokens) >= 2 and tokens[-1] in _TRAILING_INCOMPLETE:
+        return True
+    return False
+
+
+def _canonical_rule_key(antecedents: list[str], consequent: str) -> str:
+    ant_keys = sorted({_key(a) for a in antecedents if _key(a)})
+    return " & ".join(ant_keys) + " -> " + _key(consequent)
+
+
 def _split_antecedents(text: str) -> list[str]:
     text = text.strip()
     parts = re.split(r"\s*(?:&|∧|\band\b)\s*", text, flags=re.IGNORECASE)
@@ -32,6 +79,8 @@ class LogicEngine:
         if not key:
             return ""
         display = _norm(prop)
+        if is_incomplete_fact(display):
+            return ""
         existing = self.facts.get(key)
         conf = float(max(0.0, min(1.0, confidence)))
         if existing is None or conf > existing["confidence"]:
@@ -45,7 +94,7 @@ class LogicEngine:
 
     def add_rule(self, antecedents: list[str], consequent: str, confidence: float = 1.0,
                  source: str = "given") -> dict[str, Any]:
-        ants = [_norm(a) for a in antecedents if _norm(a)]
+        ants = list(dict.fromkeys(_norm(a) for a in antecedents if _norm(a)))
         cons = _norm(consequent)
         if not ants or not cons:
             raise ValueError("rule requires antecedents and a consequent")
@@ -55,8 +104,48 @@ class LogicEngine:
             "confidence": float(max(0.0, min(1.0, confidence))),
             "source": source,
         }
+        canonical = _canonical_rule_key(ants, cons)
+        for existing in self.rules:
+            if _canonical_rule_key(existing.get("antecedents") or [], str(existing.get("consequent") or "")) == canonical:
+                if rule["confidence"] > float(existing.get("confidence", 0.0)):
+                    existing["confidence"] = rule["confidence"]
+                return existing
         self.rules.append(rule)
         return rule
+
+    def deduplicate_rules(self) -> int:
+        """Remove duplicate rules by canonical (sorted antecedents -> consequent) form."""
+        removed = 0
+        seen: dict[str, dict[str, Any]] = {}
+        kept: list[dict[str, Any]] = []
+        for rule in self.rules:
+            key = _canonical_rule_key(rule.get("antecedents") or [], str(rule.get("consequent") or ""))
+            existing = seen.get(key)
+            if existing is not None:
+                existing["confidence"] = max(
+                    float(existing.get("confidence", 0.0)),
+                    float(rule.get("confidence", 0.0)),
+                )
+                removed += 1
+                continue
+            seen[key] = rule
+            kept.append(rule)
+        self.rules = kept
+        return removed
+
+    def clean_rules(self) -> int:
+        """Alias for :meth:`deduplicate_rules` (returns number removed)."""
+        return self.deduplicate_rules()
+
+    def clean_facts(self) -> int:
+        """Drop stored facts that are incomplete/truncated phrases."""
+        removed = 0
+        for key in list(self.facts):
+            fact = self.facts[key]
+            if is_incomplete_fact(str(fact.get("prop") or "")):
+                del self.facts[key]
+                removed += 1
+        return removed
 
     def parse_rule(self, text: str, confidence: float = 1.0) -> dict[str, Any]:
         """Parse 'A & B -> C', 'if A and B then C', or 'إذا A و B فإن C'."""
@@ -80,8 +169,10 @@ class LogicEngine:
             line = (line or "").strip()
             if not line or line.startswith("#"):
                 continue
+            before = len(self.rules)
             self.parse_rule(line, confidence=confidence)
-            n += 1
+            if len(self.rules) > before:
+                n += 1
         return n
 
     # ------------------------------------------------------------------ inference
@@ -255,9 +346,13 @@ class LogicEngine:
                 continue
             seen.add(sig)
             conf = max(0.35, min(0.9, (rec["conf_sum"] / max(1, rec["count"])) * 0.9))
+            before_rules = len(self.rules)
             try:
                 rule = self.add_rule([ant1, ant2], cons, confidence=conf, source="inductive_hypergraph")
             except Exception:
+                continue
+            if len(self.rules) == before_rules:
+                # Duplicate of an already known rule: do not count or re-emit it.
                 continue
             mined.append({
                 "antecedents": rule["antecedents"],

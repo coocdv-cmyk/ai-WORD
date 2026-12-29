@@ -8,13 +8,36 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
+from difflib import SequenceMatcher
 from typing import Any
 
-from ..memory.text import normalize_space
+from ..memory.text import normalize_space, relation_display
 from ..utils import utc_now
 from .universal_learner import UniversalLanguageLearner, split_sentences_ml, _CHUNK_RE
 
 _AR_DIAC = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+_INVALID_PARTS = {"none", "null", "undefined", "nil", "nan"}
+_DANGLING_LINK_RE = re.compile(
+    r"^(?:(?:therefore|thus|hence|consequently|so|additionally|moreover|furthermore|"
+    r"however|meanwhile|also|as\s+a\s+result|in\s+addition|besides|then)\b[\s,;:\-]*)"
+    r"(?:(?:[\w'-]+)\s+){0,3}?"
+    r"(?:increases?|decreases?|reduces?|supports?|causes?|enables?|prevents?|"
+    r"improves?|worsens?|affects?|requires?|leads?|produces?|results?|yields?|"
+    r"triggers?|creates?|drives?|contributes?|helps?|harms?|damages?|changes?|"
+    r"provides?|shows?|indicates?|suggests?|means?|implies?|follows?|occurs?|"
+    r"happens?)"
+    r"(?:\s+(?:the|a|an|this|that|these|those))?\s*[.!?;,:]*$",
+    re.IGNORECASE,
+)
+
+
+def _valid_triple_part(value: Any, min_chars: int = 3) -> bool:
+    if value is None:
+        return False
+    text = normalize_space(str(value)).strip()
+    if not text or text.lower() in _INVALID_PARTS or len(text) < min_chars:
+        return False
+    return any(ch.isalnum() for ch in text)
 
 
 def _char_ngrams(text: str, n: int = 3, limit: int = 2000) -> Counter:
@@ -224,6 +247,87 @@ class DiscourseEngine:
             pass
         return fallback
 
+    @staticmethod
+    def _is_dangling_link(text: str) -> bool:
+        """True for connector + transitive verb clauses with no explicit object."""
+        t = normalize_space(text or "")
+        if not t:
+            return False
+        return bool(_DANGLING_LINK_RE.match(t))
+
+    def _strip_dangling_links(self, text: str, lang: str | None = None) -> str:
+        """Remove dangling discourse clauses such as 'Therefore increases.'."""
+        t = normalize_space(text or "")
+        if not t:
+            return ""
+        parts = [p.strip() for p in re.split(r"(?<=[.!?\u061F\u3002])\s+|\n+", t) if p.strip()]
+        kept: list[str] = []
+        for part in parts:
+            if self._is_dangling_link(part):
+                continue
+            if self._is_dangling_link(part.rstrip(".!? ")):
+                continue
+            # Also trim a dangling trailing fragment after a separator.
+            for sep in (",", ";", ":"):
+                if sep in part:
+                    head, tail = part.rsplit(sep, 1)
+                    if tail.strip() and self._is_dangling_link(tail.strip()):
+                        part = head.strip() + (part[-1] if part[-1] in ".!?" else ".")
+                        break
+            if part:
+                kept.append(part)
+        return normalize_space(" ".join(kept))
+
+    @staticmethod
+    def _chain_sentence(ch: Any, connector: str) -> str:
+        """Build a valid causal sentence from a causal_closure record."""
+        if not isinstance(ch, dict):
+            return ""
+        subject = ch.get("subject")
+        relation = ch.get("relation")
+        obj = ch.get("object")
+        path = ch.get("path")
+        if isinstance(path, list) and len(path) >= 3:
+            if not _valid_triple_part(subject):
+                subject = path[0]
+            if not _valid_triple_part(obj):
+                obj = path[-1]
+        if not (_valid_triple_part(subject) and _valid_triple_part(relation) and _valid_triple_part(obj)):
+            return ""
+        subject = normalize_space(str(subject))
+        relation = str(relation).strip().lower().replace(" ", "_")
+        obj = normalize_space(str(obj))
+        if subject.lower() == obj.lower():
+            return ""
+        return f"{connector} {subject} {relation_display(relation)} {obj}"
+
+    @staticmethod
+    def _paragraph_similarity(a: str, b: str) -> float:
+        na = normalize_space(a).lower()
+        nb = normalize_space(b).lower()
+        if not na or not nb:
+            return 0.0
+        if na == nb:
+            return 1.0
+        ta = set(re.findall(r"\w+", na, flags=re.UNICODE))
+        tb = set(re.findall(r"\w+", nb, flags=re.UNICODE))
+        if not ta or not tb:
+            return 0.0
+        jaccard = len(ta & tb) / float(len(ta | tb))
+        seq = SequenceMatcher(None, na, nb).ratio()
+        return max(jaccard, seq)
+
+    def _dedupe_paragraphs(self, paragraphs: list[str], threshold: float = 0.8) -> list[str]:
+        kept: list[str] = []
+        for para in paragraphs:
+            para = normalize_space(para)
+            if not para:
+                continue
+            if any(self._paragraph_similarity(para, prev) >= float(threshold) for prev in kept):
+                continue
+            kept.append(para)
+        return kept
+
     def write_article(self, topic: str, hg: Any, *, lang: str | None = "auto", style: str = "formal",
                       max_paragraphs: int = 4, limit_claims: int = 6) -> dict[str, Any]:
         topic = normalize_space(topic)
@@ -260,29 +364,41 @@ class DiscourseEngine:
         intro_bits = [f"{connectors['intro']} {intro_topic}."]
         if uniq_claims:
             c0 = uniq_claims[0]
-            composed = self.learner.compose(c0.get("subject", ""), c0.get("relation", ""), c0.get("object", ""), lang=lang)
-            raw = composed.get("text") if composed and composed.get("text") else (c0.get("sentence") or c0.get("statement") or "")
-            line = self._filter_text_for_lang(raw, lang)
-            if line:
-                intro_bits.append(line)
+            if not (_valid_triple_part(c0.get("subject")) and _valid_triple_part(c0.get("relation"))
+                    and _valid_triple_part(c0.get("object"))):
+                c0 = None
+            if c0:
+                composed = self.learner.compose(c0.get("subject", ""), c0.get("relation", ""), c0.get("object", ""), lang=lang)
+                raw = composed.get("text") if composed and composed.get("text") else (c0.get("sentence") or c0.get("statement") or "")
+                line = self._filter_text_for_lang(raw, lang)
+                line = self._strip_dangling_links(line, lang)
+                if line and not self._is_dangling_link(line):
+                    intro_bits.append(line)
         paragraphs.append(" ".join([b for b in intro_bits if b]).strip())
 
         body_claims = uniq_claims[1:1 + max(1, max_paragraphs - 2)]
         for i, c in enumerate(body_claims, 1):
+            if not (_valid_triple_part(c.get("subject")) and _valid_triple_part(c.get("relation"))
+                    and _valid_triple_part(c.get("object"))):
+                continue
             sent = c.get("sentence") or c.get("statement") or ""
             composed = self.learner.compose(c.get("subject", ""), c.get("relation", ""), c.get("object", ""), lang=lang)
             line = composed.get("text") if composed and composed.get("text") else sent
             line = self._filter_text_for_lang(line, lang)
+            line = self._strip_dangling_links(line, lang)
             if not line:
                 continue
             para = f"{connectors['add']}? {line}" if lang.startswith("ar") else f"{connectors['add']}, {line}"
             if i - 1 < len(chains):
                 ch = chains[i - 1]
-                para2 = f"{connectors['cause']} {ch.get('subject', '')} {ch.get('relation', '')} {ch.get('object', '')}".strip()
+                para2 = self._chain_sentence(ch, connectors["cause"])
                 para2 = self._filter_text_for_lang(para2, lang)
-                if para2:
+                para2 = self._strip_dangling_links(para2, lang).rstrip(". ")
+                if para2 and not self._is_dangling_link(para2):
                     para = para + " " + para2 + "."
-            paragraphs.append(para.strip())
+            para = self._strip_dangling_links(para, lang)
+            if para:
+                paragraphs.append(para.strip())
 
         # conclusion must match requested language 100%
         is_ar = lang.startswith("ar")
@@ -321,8 +437,10 @@ class DiscourseEngine:
                     para = para + ("?" if lang.startswith("zh") else ".")
             # final language purity guard
             para = self._filter_text_for_lang(para, lang) or para
+            para = self._strip_dangling_links(para, lang)
             if para and self._language_matches(para, lang):
                 cleaned.append(para)
+        cleaned = self._dedupe_paragraphs(cleaned)
         # ensure at least intro+conclusion
         if not cleaned:
             cleaned = [conclusion]
